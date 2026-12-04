@@ -19,6 +19,7 @@ export const RECOMMENDED = {
   tester: { agent: "claude", model: "sonnet", effort: "medium" },
   reviewer: { agent: "claude", model: "opus", effort: "high" },
   docs: { agent: "claude", model: "sonnet", effort: "low" },
+  committer: { agent: "claude", model: "sonnet", effort: "low" },
 };
 export const MODELS = {
   claude: ["", "opus", "sonnet", "haiku"],
@@ -80,11 +81,11 @@ export const REVIEW_DIR = ".coderwriter";
 
 export function prefs() {
   const raw = shared(PREFS) ?? {};
-  const p = { writer: "claude", reviewer: "claude", max: 3, auto: true, oneShot: false, lens: false, team: false, tester: "claude", pm: "claude", docs: "claude", docsOn: true, worktree: true, turnLimit: 30, ...raw, ...(raw.autoDefault ? {} : { auto: true }) };
+  const p = { writer: "claude", reviewer: "claude", max: 3, auto: true, oneShot: false, lens: false, team: false, tester: "claude", pm: "claude", docs: "claude", docsOn: true, committer: "claude", committerOn: true, worktree: true, turnLimit: 30, ...raw, ...(raw.autoDefault ? {} : { auto: true }) };
   p.flags = { claude: "", codex: "", gemini: "", antigravity: "", ...(p.flags ?? {}) };
   p.menu = { claude: false, codex: false, gemini: false, antigravity: false, ...(p.menu ?? {}) };
   p.models = Array.isArray(p.models) ? p.models : [];
-  p.commands = { writer: "", reviewer: "", tester: "", pm: "", docs: "", ...(p.commands ?? {}) };
+  p.commands = { writer: "", reviewer: "", tester: "", pm: "", docs: "", committer: "", ...(p.commands ?? {}) };
   p.tune = Object.fromEntries(Object.entries(RECOMMENDED).map(([role, d]) => [role, { model: d.model, effort: d.effort, ...(p.tune?.[role] ?? {}) }]));
   p.tests = p.tests && typeof p.tests === "object" ? p.tests : {};
   return p;
@@ -733,7 +734,6 @@ async function teamRound(tab, g) {
   const again = repeats.length ? ` · ${repeats.length} repeated from round ${round - 1}` : "";
   const unsure = v.verdict === "unknown" ? " · a check gave no result" : "";
   update(tab, { phase: "reviewed", stage: null, verdict: v.verdict, repeats, note: `Round ${round}: ${summary}${again}${unsure}` });
-  if (v.verdict === "approved" && !planRunning(pair(tab))) askAudit(tab);
   return v.verdict;
 }
 
@@ -743,7 +743,7 @@ async function teamRound(tab, g) {
 // subtasks to the coder one by one, each through the team's rounds until approved, and the
 // PM writes .coderwriter/report.md at the end. The PM only plans and reports: the hand-offs
 // are this code, so a confused agent can't derail them.
-export const PLAN = `${REVIEW_DIR}/plan.md`, REPORT = `${REVIEW_DIR}/report.md`, DOCS = `${REVIEW_DIR}/docs.md`;
+export const PLAN = `${REVIEW_DIR}/plan.md`, REPORT = `${REVIEW_DIR}/report.md`, DOCS = `${REVIEW_DIR}/docs.md`, COMMIT_NOTES = `${REVIEW_DIR}/commit.md`;
 // What each approved subtask changed, and the coder's notes on it: written by coderwriter,
 // read by agents whose conversation was cleared for the next subtask, and by the PM's report.
 export const PROGRESS = `${REVIEW_DIR}/progress.md`;
@@ -767,12 +767,23 @@ const PM_RULES = `You NEVER write code, edit project files, or spawn subagents, 
 const PAIR = "a coderwriter writer/reviewer pair working in this folder: a WRITER makes the changes and leaves them uncommitted, " +
   `and a REVIEWER checks them each round and writes its verdict and findings to ${REVIEW_DIR}/review-<n>.md. ` +
   "coderwriter, a program, hands the work between you.";
+const COMMITTER_CHARTER = `You are the GIT COMMITTER in coderwriter. You handle the local git workflow (inspecting status/branches/worktrees, ` +
+  `git checkout, branching out with git checkout -b or renaming the worktree branch, staging, local git commit, and local git merge). ` +
+  `RULES: 1) ALWAYS ask the user BEFORE running any branch, checkout, commit, or merge command: show the current branch, worktree/main repo state, ` +
+  `and changed files, then ask which branch to commit or branch out to, whether and which target branch to merge into, and confirm the commit message. ` +
+  `Wait for the user's reply before changing git state. ` +
+  `2) Worktrees: git forbids checking out a branch already checked out in another worktree; if merging into such a branch, check that worktree's ` +
+  `\`git -C <path> status --porcelain\` first and merge there ONLY if clean (if dirty, warn the user and stop—never stash, overwrite, or reset their files). ` +
+  `3) LOCAL ONLY: NEVER run \`git push\`, \`git push --force\`, \`git reset --hard\`, \`git clean -fd\`, or delete branches/worktrees unless the user explicitly asks. ` +
+  `4) Never stage or commit \`${REVIEW_DIR}/\`. Never edit source code (if a merge has conflicts, stop and ask the user how to resolve them). ` +
+  `5) Once done, write a short summary (branch, commit SHA, merge result) to ${COMMIT_NOTES} and stop.`;
 export const PAIR_CHARTERS = {
   writer: `You are the WRITER in ${PAIR} You make the changes in this folder and leave them uncommitted. ` +
     `Keep edits strictly scoped to the task: never delete or rewrite unrelated files, and never delete or skip existing tests to make tests pass. ` +
     `After each review, read ${REVIEW_DIR}/review-<n>.md and address its findings.` + ALWAYS,
   reviewer: `You are the REVIEWER in ${PAIR} Each round you review the writer's uncommitted changes and write your verdict and ` +
     `numbered findings to ${REVIEW_DIR}/review-<n>.md. You NEVER edit project files (you may only write inside ${REVIEW_DIR}/).` + ALWAYS,
+  committer: COMMITTER_CHARTER,
 };
 export const CHARTERS = {
   writer: `You are the CODER in ${TEAM} You make the changes in this folder and leave them uncommitted. Test files belong to the ` +
@@ -786,6 +797,7 @@ export const CHARTERS = {
   pm: `You are the PM in ${TEAM} You plan (${PLAN}) and, when everything is approved, report (${REPORT}). ${PM_RULES}`,
   docs: `You are the DOCS WRITER in ${TEAM} Once the work is approved you update the documentation to match it. ` +
     `Edit documentation only, never code or tests.` + ALWAYS,
+  committer: COMMITTER_CHARTER,
 };
 // Antigravity (agy) loads custom agents from ~/.gemini/config/agents/<name>/agent.md.
 // For the PM role, an explicit tool allowlist removes invoke_subagent / define_subagent /
@@ -1289,8 +1301,146 @@ async function afterApproval(tab, g) {
   update(tab, { plan: { ...pair(tab).plan, done: true }, auto: false, phase: "approved", note: `All ${n} subtasks done: report in ${REPORT}` });
   notify({ title: "coderwriter: done", body: `${p.task || "The plan"}: all ${n} subtasks approved. The PM's report is in ${REPORT}.${worktreeNote(p)}`,
     level: "success", action: { name: "tab.select", args: { id: tab } } });
-  askAudit(tab);
+  await finishApproval(tab, g);
   return "done";
+}
+
+// ---- the git committer ----------------------------------------------------------
+// An optional agent (available in both Pair and Team) that handles local git workflow
+// (checkout, branching out, local commit, and local merge). Always asks the user first
+// which branch to commit/branch out to and where to merge, and never pushes remotely.
+export function committerBrief(p) {
+  const location = p.worktree
+    ? `This session is in a git worktree at \`${p.worktree.path}\` on branch \`${p.worktree.branch}\` ` +
+      `(main repository: \`${p.sourceFolder}\`). Remember: git forbids checking out a branch already checked out in another worktree; ` +
+      `if the user wants to merge into a branch checked out in \`${p.sourceFolder}\`, check \`git -C "${p.sourceFolder}" status --porcelain\` first ` +
+      `and merge there ONLY if it is clean (if dirty, stop and warn the user).`
+    : `This session is in \`${p.folder}\` (branch \`${p.baseBranch ?? "unknown"}\`).`;
+  const context = p.kind === "team"
+    ? ` Team notes if present: ${PLAN}, ${REPORT}${roleOf(p, "docs") ? `, ${DOCS}` : ""}.`
+    : "";
+  return `You are the GIT COMMITTER.${p.task ? ` The task was: ${p.task.replace(/\s+/g, " ")}.` : ""} ${location}${context} ` +
+    `Worktrees often start on a temporary branch (e.g. cw/...), so NEVER assume the branch or merge target. ` +
+    `Step 1: Inspect \`git status\`, \`git diff --stat\`, \`git branch -a\`, and \`git worktree list\` (ignore \`${REVIEW_DIR}/\`). ` +
+    `Step 2: Present a short summary of the current branch, worktree/main repo state, and changed files, then ALWAYS ask the user here in this pane and wait for their answer: ` +
+    `(a) what branch to commit on (keep current branch, rename it, or branch out with \`git checkout -b <name>\`), ` +
+    `(b) whether and which target branch to merge into, and ` +
+    `(c) confirm the proposed commit message. Do NOT run checkout, branch, commit, or merge before the user answers. ` +
+    `Step 3: After the user answers, perform the requested local git steps (\`git checkout\` / branch out / \`git add\` excluding \`${REVIEW_DIR}/\` / \`git commit\` / local \`git merge\`). ` +
+    `LOCAL ONLY: never run \`git push\`, \`git reset --hard\`, or delete branches/worktrees unless the user explicitly asks. ` +
+    `Step 4: Write a short summary of what you did (branch, commit SHA, merge target/result) to \`${COMMIT_NOTES}\` and stop.`;
+}
+async function readCommitNotes(p) {
+  try { return await readTextFile(join(p.folder, COMMIT_NOTES), where(p)); } catch { return null; }
+}
+async function syncGitHead(tab) {
+  const p = pair(tab);
+  if (!p) return null;
+  const cur = await gitHeadInfo(p);
+  if (!cur) return null;
+  const wt = p.worktree && cur.branch && cur.branch !== "HEAD" ? { ...p.worktree, branch: cur.branch } : p.worktree;
+  update(tab, { baseHead: cur.head, baseBranch: cur.branch, ...(p.worktree ? { worktree: wt } : {}) });
+  return cur;
+}
+async function ensureCommitter(tab, agent) {
+  const p = pair(tab);
+  const existing = roleOf(p, "committer");
+  if (existing?.t) {
+    const s = status(existing.t);
+    if (s.state !== "gone" && s.state !== "finished") {
+      if (!hasPane(existing.t)) {
+        const anchor = roleOf(p, "docs")?.t ?? p.reviewer?.t ?? p.writer?.t;
+        if (anchor && hasPane(anchor)) await placePane(existing.t, anchor, "down", false);
+        else { run("terminal.keep", { terminal: existing.t, place: "right" }); await waitPane(existing.t); }
+      }
+      run("pane.focus", { terminal: existing.t });
+      return existing;
+    }
+  }
+  const spec = agent ?? p.committerSpec;
+  if (!spec) throw new Error("No committer agent configured");
+  const machine = p.machine ?? null;
+  const strip = (id) => (machine && id.startsWith(machine + "/") ? id.slice(machine.length + 1) : id);
+  const t = await launchRole({
+    spaceId: strip(p.space ?? ""), rawTab: strip(p.tab), machine, folder: p.folder,
+    role: "committer", agent: spec, inTab: false, team: p.kind === "team", oneShot: false, agyPmAgent: false,
+  });
+  const entry = { agent: spec.key, name: spec.name, t };
+  update(tab, { roles: { ...(pair(tab).roles ?? {}), committer: entry }, committerSpec: { key: spec.key, name: spec.name, run: spec.run ?? null, command: spec.command ?? null } });
+  const anchor = roleOf(pair(tab), "docs")?.t ?? pair(tab).reviewer?.t ?? pair(tab).writer?.t;
+  try {
+    if (anchor && hasPane(anchor)) await placePane(t, anchor, "down", false);
+  } catch { /* placed below */ }
+  if (!hasPane(t)) { run("terminal.keep", { terminal: t, place: "right" }); await waitPane(t); }
+  run("pane.focus", { terminal: t });
+  return entry;
+}
+async function waitCommit(tab, g, beforeNotes, beforeHead) {
+  let told = false, sawWork = false;
+  for (;;) {
+    if (gen[tab] !== g) throw new Cancelled();
+    const p = pair(tab), cm = roleOf(p, "committer");
+    const s = status(cm?.t);
+    if (s.state === "gone" || s.state === "finished") {
+      await syncGitHead(tab);
+      update(tab, { phase: "idle", note: "Committer pane closed" });
+      return;
+    }
+    if (s.status === "working") {
+      sawWork = true;
+      if (p.phase !== "committing") update(tab, { phase: "committing", note: "Committer is running git commands" });
+      await sleep(2000);
+      continue;
+    }
+    const notes = await readCommitNotes(p);
+    const cur = await gitHeadInfo(p);
+    if (gen[tab] !== g) throw new Cancelled();
+    const notesChanged = notes != null && notes !== beforeNotes;
+    const gitChanged = Boolean(cur && beforeHead && (cur.head !== beforeHead.head || cur.branch !== beforeHead.branch));
+    if (notesChanged || gitChanged) {
+      await syncGitHead(tab);
+      const branch = cur?.branch && cur.branch !== "HEAD" ? cur.branch : null;
+      update(tab, { phase: "committed", pauseReason: null, note: branch ? `Committed locally on ${branch}` : "Local git commit complete" });
+      notify({ title: "coderwriter: committed", body: branch ? `Local git complete on ${branch}.` : "Local git commit complete.",
+        level: "success", action: { name: "tab.select", args: { id: tab } } });
+      return;
+    }
+    if (!told && ["idle", "done", "blocked", "error"].includes(s.status)) {
+      told = true;
+      update(tab, { phase: "commit_wait", note: "Committer asks where to commit/merge — answer in its pane" });
+      notify({ title: "coderwriter: choose branch to commit", body: "Answer the Committer in its pane (branch, merge target, local commit)",
+        level: "info", action: { name: "tab.select", args: { id: tab } } });
+    }
+    await sleep(2000);
+  }
+}
+async function runCommitter(tab, g, agent = null) {
+  const p = pair(tab);
+  const beforeHead = await gitHeadInfo(p);
+  if (!beforeHead) throw new Error("Not a git repository: nothing to commit");
+  const beforeNotes = await readCommitNotes(p);
+  update(tab, { auto: false, phase: "committing", pauseReason: null, note: "Starting git committer" });
+  const cm = await ensureCommitter(tab, agent);
+  if (gen[tab] !== g) throw new Cancelled();
+  update(tab, { phase: "committing", note: "Committer is checking git state and will ask where to branch/merge" });
+  await say(tab, g, cm.t, "committer", committerBrief(pair(tab)));
+  await waitCommit(tab, g, beforeNotes, beforeHead);
+}
+async function finishApproval(tab, g) {
+  const p = pair(tab);
+  if (p?.committerOn && p.committerSpec && await gitHeadInfo(p)) {
+    await runCommitter(tab, g);
+  } else {
+    askAudit(tab);
+  }
+}
+function interruptCommit(tab) {
+  if (busy[tab] && pair(tab)?.phase === "commit_wait") { gen[tab] = (gen[tab] ?? 0) + 1; busy[tab] = false; return true; }
+  return pair(tab)?.phase === "commit_wait";
+}
+export function commit(tab, agent = null) {
+  interruptCommit(tab);
+  return job(tab, (g) => runCommitter(tab, g, agent));
 }
 const planRunning = (p) => Boolean(p?.plan?.approved && !p.plan.done);
 // Where the work is, for the "done" toasts of a pair in its own worktree.
@@ -1536,7 +1686,6 @@ async function reviewRound(tab, g, kinds = null) {
   }
   const again = repeats.length ? ` · ${repeats.length} repeated from round ${round - 1}` : "";
   update(tab, { phase: "reviewed", verdict: v.verdict, repeats, note: `Round ${round}${kinds ? " audit" : ""}: ${v.summary}${again}` });
-  if (v.verdict === "approved" && !kinds) askAudit(tab);
   return v.verdict;
 }
 
@@ -1579,6 +1728,7 @@ async function loop(tab, g) {
     if (verdict === "approved") {
       update(tab, { auto: false, phase: "approved", repeatStreak: 0, pauseReason: null, note: `Approved in round ${p.round}` });
       notify({ title: "coderwriter: approved", body: `${p.task || "The change"} — approved in round ${p.round}.${worktreeNote(p)}`, level: "success", action: { name: "tab.select", args: { id: tab } } });
+      await finishApproval(tab, g);
       return;
     }
     if (verdict !== "changes") {
@@ -1610,23 +1760,38 @@ async function loop(tab, g) {
 }
 
 export function review(tab) {
+  const fromCommit = interruptCommit(tab);
   const alert = pair(tab)?.safetyAlert;
   update(tab, { pauseReason: null, ...(alert?.sig ? { safetyAck: alert.sig, safetyAlert: null } : {}) });
   return job(tab, async (g) => {
-    if (pair(tab)?.kind !== "team") return reviewRound(tab, g);
+    if (fromCommit) await syncGitHead(tab);
+    if (pair(tab)?.kind !== "team") {
+      const v = await reviewRound(tab, g);
+      if (v === "approved") await finishApproval(tab, g);
+      return v;
+    }
     const v = await teamRound(tab, g);
-    if (v === "approved" && planRunning(pair(tab))) await afterApproval(tab, g);
+    if (v === "approved") {
+      if (planRunning(pair(tab))) await afterApproval(tab, g);
+      else await finishApproval(tab, g);
+    }
   });
 }
 export function audit(tab, kinds) {
   const ok = (kinds ?? []).filter((k) => AUDITS.includes(k));
   if (!ok.length) return;
+  const fromCommit = interruptCommit(tab);
   if (busy[tab]) { notify({ title: "coderwriter", body: "The pair is busy: press Audit again when it's done", level: "warning" }); return; }
-  return job(tab, (g) => reviewRound(tab, g, ok));
+  return job(tab, async (g) => {
+    if (fromCommit) await syncGitHead(tab);
+    return reviewRound(tab, g, ok);
+  });
 }
 export function feedback(tab) {
+  const fromCommit = interruptCommit(tab);
   update(tab, { pauseReason: null });
-  return job(tab, (g) => {
+  return job(tab, async (g) => {
+    if (fromCommit) await syncGitHead(tab);
     const p = pair(tab);
     if (p?.phase === "tests_failed") return fixTests(tab, g);
     return p?.round ? fixRound(tab, g) : Promise.reject(new Error("No review yet: send to review first"));
@@ -1642,9 +1807,10 @@ export function testNow(tab) {
   });
 }
 export function setAuto(tab, on) {
+  const fromCommit = on ? interruptCommit(tab) : false;
   const alert = on ? pair(tab)?.safetyAlert : null;
   update(tab, { auto: on, ...(on ? { pauseReason: null, repeatStreak: 0 } : {}), ...(alert?.sig ? { safetyAck: alert.sig, safetyAlert: null } : {}) });
-  if (on && !busy[tab]) job(tab, (g) => loop(tab, g));
+  if (on && !busy[tab]) job(tab, async (g) => { if (fromCommit) await syncGitHead(tab); await loop(tab, g); });
   if (!on) update(tab, { pauseReason: null, note: "Auto loop off" });
 }
 
@@ -1725,8 +1891,19 @@ async function arrangeTeam(w, r, tt, pm, docs = null) {
   run("pane.focus", { terminal: pm ?? w }); // you talk to the PM first
 }
 
+async function launchRole({ spaceId, rawTab, machine, folder, role, agent, inTab = true, team = false, oneShot = false, agyPmAgent = false }) {
+  const args = ["run", "--bg", "--keep", "--json", "--no-parent", "--cwd", folder];
+  if (machine) args.push("--on", machine);
+  if (inTab) args.push("--label", `herdr.space=${spaceId}`, "--label", `herdr.tab=${rawTab}`);
+  args.push("--label", `coderwriter.role=${role}`, "--label", `coderwriter.pair=${rawTab}`, "--", ...withShellPath([...launchArgv(agent, role, { oneShot }),
+    ...charterArgs(agent.key, role, { team, agyPmAgent })]));
+  const r = await hcJson(args);
+  if (!r.address) throw new Error(`Could not start the ${role} (${agent.name})`);
+  return r.address;
+}
+
 // Start a pair: two agents in a new tab of `space`, writer left, reviewer right.
-export async function start({ space, folder, sourceFolder = null, task, constraints = "", writer, reviewer, tester = null, pm = null, docs = null, max, auto, oneShot = false, lens = false, team = false, worktree = null, turnLimit = 30 }) {
+export async function start({ space, folder, sourceFolder = null, task, constraints = "", writer, reviewer, tester = null, pm = null, docs = null, committer = null, committerOn = false, max, auto, oneShot = false, lens = false, team = false, worktree = null, turnLimit = 30 }) {
   const machine = space.machine ?? null;
   const strip = (id) => (machine && id.startsWith(machine + "/") ? id.slice(machine.length + 1) : id);
   const raw = newTabId();
@@ -1737,16 +1914,7 @@ export async function start({ space, folder, sourceFolder = null, task, constrai
   const agyPmAgent = team && pm?.key === "antigravity" ? await ensureAgyPmAgent(machine) : false;
   // inTab: labelled into the new tab, which the app lays out side by side; a team's other
   // agents start without a pane and arrangeTeam() places them.
-  const launch = async (role, agent, inTab = true) => {
-    const args = ["run", "--bg", "--keep", "--json", "--no-parent", "--cwd", folder];
-    if (machine) args.push("--on", machine);
-    if (inTab) args.push("--label", `herdr.space=${strip(space.id)}`, "--label", `herdr.tab=${raw}`);
-    args.push("--label", `coderwriter.role=${role}`, "--label", `coderwriter.pair=${raw}`, "--", ...withShellPath([...launchArgv(agent, role, { oneShot }),
-      ...charterArgs(agent.key, role, { team, agyPmAgent })]));
-    const r = await hcJson(args);
-    if (!r.address) throw new Error(`Could not start the ${role} (${agent.name})`);
-    return r.address;
-  };
+  const launch = (role, agent, inTab = true) => launchRole({ spaceId: strip(space.id), rawTab: raw, machine, folder, role, agent, inTab, team, oneShot, agyPmAgent });
   const w = await launch("writer", writer);
   const r = await launch("reviewer", reviewer, !team);
   const tt = team && tester ? await launch("tester", tester, false) : null;
@@ -1754,16 +1922,18 @@ export async function start({ space, folder, sourceFolder = null, task, constrai
   const dT = team && docs ? await launch("docs", docs, false) : null;
   const role = (a, t) => (t ? { agent: a.key, name: a.name, t } : null);
   const roles = Object.fromEntries(Object.entries({ tester: role(tester, tt), pm: role(pm, pmT), docs: role(docs, dT) }).filter(([, v]) => v));
+  const committerSpec = committer ? { key: committer.key, name: committer.name, run: committer.run ?? null, command: committer.command ?? null } : null;
   update(tab, {
     tab, space: space.id, machine, folder, sourceFolder, task, constraints,
     writer: { agent: writer.key, name: writer.name, t: w },
     reviewer: { agent: reviewer.key, name: reviewer.name, t: r },
     ...(team ? { stages: teamStageIds(tt), roles } : {}),
+    committerOn: Boolean(committerOn && committerSpec), committerSpec,
     round: 0, max, auto, oneShot, lens, kind: team ? "team" : "pair", worktree, turnLimit, verdict: null, phase: "starting", note: "Starting agents", started: Date.now(),
   });
   // Clear stale top-level round files from earlier pairs in the same folder so Reviews and
   // repeat detection start clean (leaves custom subdirs/files inside .coderwriter/ alone).
-  await sh(pair(tab), 'rm -rf "$1"/review-*.md "$1"/tests-*.txt "$1"/round-* 2>/dev/null || true', [REVIEW_DIR]).catch(() => null);
+  await sh(pair(tab), 'rm -rf "$1"/review-*.md "$1"/tests-*.txt "$1"/round-* "$1"/commit.md 2>/dev/null || true', [REVIEW_DIR]).catch(() => null);
   // Round 0: the files and HEAD before the writer touches them (no-op outside a git repo).
   const headInfo = await gitHeadInfo(pair(tab));
   if (headInfo) update(tab, { baseHead: headInfo.head, baseBranch: headInfo.branch });
@@ -1815,8 +1985,8 @@ export function resumeNote() {
       all[tab] = { ...all[tab], pauseReason: null, note: "Re-attached after reload: waiting for turn to finish" };
       reattach.push(tab);
       changed = true;
-    } else if (["starting", "writing", "reviewing", "auditing", "fixing", "planning", "documenting", "reporting"].includes(p.phase) || p.auto) {
-      all[tab] = { ...all[tab], auto: false, phase: "paused", pauseReason: "Herdr reloaded", note: "Paused (Herdr reloaded): press Review or Auto to go on" };
+    } else if (["starting", "writing", "reviewing", "auditing", "fixing", "planning", "documenting", "reporting", "committing", "commit_wait"].includes(p.phase) || p.auto) {
+      all[tab] = { ...all[tab], auto: false, phase: "paused", pauseReason: "Herdr reloaded", note: "Paused (Herdr reloaded): press Review, Commit or Auto to go on" };
       changed = true;
     }
   }

@@ -10,8 +10,12 @@ work before you see it.
   quality and security, round after round, until every check passes. At the end an optional
   **Docs writer** brings the documentation up to date, and the PM writes a report.
 
-Nothing is ever committed: the work stays uncommitted for you to review and commit. By
-default it happens in a **git worktree of its own** (a new branch from your last commit), so
+Nothing is committed by the writer, tester, reviewer, PM, or docs writer: the work stays
+uncommitted through every review round. An optional **Git committer** agent (on by default,
+available in both Pair and Team) steps in once the work is approved—or whenever you press
+**Commit**—to ask which branch to commit or branch out to and where to merge, then handles
+`git checkout`, branching, local `git commit`, and local `git merge` (never `git push`). By
+default work happens in a **git worktree of its own** (a new branch from your last commit), so
 your working copy is never touched.
 
 ![coderwriter](preview.png)
@@ -129,7 +133,17 @@ You ─task─▶ PM ─(asks you if unclear)─▶ plan ─▶ you approve
   without its file (a review or check with no `VERDICT` line, the PM's report, the docs
   writer's notes) is reminded once before the round counts it as missing.
 - **The bar follows the shown tab**: in a pair's or team's tab it shows only that one's
-  status and **Review**, **Feedback**, **Plan**, **Audit**, **Auto**, **Stop**.
+  status and **Review**, **Feedback**, **Plan**, **Audit**, **Commit**, **Auto**, **Stop**.
+- **Git committer** (optional, on by default for both Pair and Team; a switch in its row):
+  spawned on demand once the work is approved (or anytime from **Commit** in the bar). Because
+  worktrees start on a temporary `cw/...` branch, it always inspects `git status`, `git branch -a`,
+  and `git worktree list` and **asks you in its pane first**—which branch to commit or branch out
+  to, whether and which target branch to merge into, and the commit message—before running any
+  git command. It handles `git checkout`, `git checkout -b`, staging (excluding `.coderwriter/`),
+  local `git commit`, and local `git merge` (including merging into a branch checked out in the
+  main repository worktree only if that working copy is clean), never runs `git push` unless
+  explicitly asked, syncs coderwriter's git integrity baseline afterward, and writes a summary to
+  `.coderwriter/commit.md` (shown under **Commit** in the Reviews panel).
 - **Any agent per role, with its own model and effort**: any agent Herdr knows and finds
   installed (Claude Code, Codex, Gemini CLI, Antigravity `agy`, Copilot, …), a custom model,
   or **Command** (a command line of your own). Each role has per-agent tuning added to its
@@ -144,6 +158,7 @@ You ─task─▶ PM ─(asks you if unclear)─▶ plan ─▶ you approve
   | Tester | sonnet | medium | writing tests is well specified |
   | Reviewer | opus | high | finding bugs and security holes pays off most |
   | Docs writer | sonnet | low | prose from a known change |
+  | Git committer | sonnet | low | interactive local git branch, commit, and merge |
 
   A Command replaces the launch flags, so add the ones you want. Use agents Herdr shows a
   status for: coderwriter waits for each turn to end by it.
@@ -210,8 +225,8 @@ removes it.
 
 Keys (optional, in `~/.config/herdr-app/keys.json`): `coderwriter.new` (the dialog),
 `coderwriter.team` (Team on or off for the next one), `coderwriter.review`,
-`coderwriter.feedback`, `coderwriter.auto`, `coderwriter.stop`, `coderwriter.show-plan`,
-`coderwriter.show-audit`.
+`coderwriter.feedback`, `coderwriter.commit`, `coderwriter.auto`, `coderwriter.stop`,
+`coderwriter.show-plan`, `coderwriter.show-audit`.
 
 ## What it writes
 
@@ -227,6 +242,7 @@ Everything goes in `.coderwriter/` in the pair's folder, which is added to the r
 | `progress.md` | each approved subtask: its files changed and the coder's notes |
 | `plan.md`, `report.md` | the team PM's plan and final report |
 | `docs.md` | what the docs writer updated |
+| `commit.md` | what the git committer branched, committed, and merged locally |
 | `security-audit/` | the security audit's working files |
 
 ## What it runs and reads

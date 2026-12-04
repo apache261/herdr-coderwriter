@@ -47,6 +47,7 @@ class Bar {
         else if (!p) notify({ title: "coderwriter", body: "This tab is not a writer/reviewer pair", level: "info" });
         else if (c === "review") P.review(p.tab);
         else if (c === "feedback") P.feedback(p.tab);
+        else if (c === "commit") this.commit(cx, p);
         else if (c === "auto") P.setAuto(p.tab, !p.auto);
         else if (c === "stop") P.stop(p.tab);
         cx.notify();
@@ -87,8 +88,9 @@ class Bar {
         const pick = (key, role) => agentFor(key, list, role);
         const w = pick(pr.writer, "writer"), r = pick(pr.reviewer, "reviewer"), tt = pr.team ? pick(pr.tester, "tester") : null, pm = pr.team ? pick(pr.pm, "pm") : null;
         const docs = pr.team && pr.docsOn ? pick(pr.docs, "docs") : null;
+        const committer = pr.committerOn ? pick(pr.committer, "committer") : null;
         for (const [role, a, key] of [["writer", w, pr.writer], ["reviewer", r, pr.reviewer], ...(tt ? [["tester", tt, pr.tester], ["PM", pm, pr.pm]] : []),
-          ...(docs ? [["docs writer", docs, pr.docs]] : [])]) {
+          ...(docs ? [["docs writer", docs, pr.docs]] : []), ...(committer ? [["committer", committer, pr.committer]] : [])]) {
           if (P.isCustom(key) && !a.custom) throw new Error(`The ${role} model was removed: pick another`);
           if (a?.cmd && !a.command) throw new Error(`The ${role}'s command is empty: type it in New pair…`);
           if (!a || !a.installed) throw new Error(a?.custom ? `The ${role} model ${a.name} runs through Codex, which is not installed on ${space.machine ?? "this computer"}`
@@ -105,12 +107,36 @@ class Bar {
         }
         this.starting = false;
         cx.notify();
-        await P.start({ space, folder, sourceFolder, task, constraints, writer: w, reviewer: r, tester: tt, pm, docs, max: pr.max, auto: pr.auto && Boolean(task),
+        await P.start({ space, folder, sourceFolder, task, constraints, writer: w, reviewer: r, tester: tt, pm, docs, committer, committerOn: Boolean(pr.committerOn), max: pr.max, auto: pr.auto && Boolean(task),
           oneShot: Boolean(pr.oneShot && !pr.team), lens: Boolean(pr.lens), team: Boolean(pr.team), worktree, turnLimit: pr.turnLimit ?? 30 });
       } catch (e) {
         notify({ title: "coderwriter", body: String(e.message ?? e), level: "error" });
       }
       this.starting = false;
+      cx.notify();
+    });
+  }
+
+  commit(cx, p) {
+    if (!p) return;
+    if (p.phase === "commit_wait" && p.roles?.committer?.t && panes().some((x) => x.terminal === p.roles.committer.t)) {
+      run("pane.focus", { terminal: p.roles.committer.t });
+      return;
+    }
+    cx.spawn(async (cx) => {
+      try {
+        const pr = P.prefs();
+        let list = known(p.machine ?? null);
+        if (!list.length) { try { list = await refreshKnown(p.machine ?? null); } catch { /* use cached */ } }
+        const a = agentFor(pr.committer, list, "committer");
+        if (P.isCustom(pr.committer) && !a.custom) throw new Error("The committer model was removed: pick another");
+        if (a?.cmd && !a.command) throw new Error("The committer's command is empty: type it in New pair…");
+        if (!a || a.installed === false) throw new Error(a?.custom ? `The committer model ${a.name} runs through Codex, which is not installed`
+          : `The committer agent (${pr.committer}) is not installed`);
+        P.commit(p.tab, a);
+      } catch (e) {
+        notify({ title: "coderwriter", body: String(e.message ?? e), level: "error" });
+      }
       cx.notify();
     });
   }
@@ -220,6 +246,11 @@ class Bar {
       steps.push({ id: "docs", icon: "book", name: "Docs", s,
         tip: { active: "updating the documentation", fail: `changed more than docs: ${(p.docsOther ?? []).join(", ")}`, pass: "documentation updated", pending: "at the end" }[s] });
     }
+    if (p.committerOn || p.roles?.committer) {
+      const s = p.phase === "committing" ? "active" : p.phase === "commit_wait" ? "you" : p.phase === "committed" ? "pass" : "pending";
+      steps.push({ id: "committer", icon: "branch", name: "Commit", s,
+        tip: { active: "running local git commands", you: "asks branch & merge target", pass: "committed locally", pending: "at the end" }[s] });
+    }
     const color = { active: t.working, pass: ok, fail: t.blocked, you: t.accent, unknown: t.dim, pending: t.dim };
     const plan = p.plan?.approved && !p.plan.done ? (p.plan.final ? "final" : `${p.plan.at + 1}/${p.plan.tasks.length}`) : null;
     return h_flex().id("team-strip").flex_none().gap(1).items_center()
@@ -251,7 +282,7 @@ class Bar {
   render() {
     const t = theme();
     const p = this.current();
-    const busy = p ? P.isBusy(p.tab) : false;
+    const busy = p ? P.isBusy(p.tab) && p.phase !== "commit_wait" : false;
     const sep = () => div().w(1).h(22).flex_none().bg(t.border);
 
     // A pair or team tab: its own controls, the full width. Any other tab: the buttons that
@@ -269,8 +300,9 @@ class Bar {
       .child(this.button(t, "to-writer", "arrow-left", "Feedback", () => P.feedback(p.tab), { enabled: !busy && ((p.round ?? 0) > 0 || p.phase === "tests_failed") }))
       .when(Boolean(p.roles?.pm), (el) => el.child(this.button(t, "plan", "list", "Plan", () => P.askPlan(p.tab))))
       .child(this.button(t, "audit", "shield", "Audit", () => P.askAudit(p.tab), { enabled: !busy }))
+      .child(this.button(t, "commit", "branch", "Commit", (cx) => this.commit(cx, p), { enabled: !busy }))
       .child(this.autoToggle(t, p))
-      .child(this.button(t, "stop", "stop", "Stop", () => P.stop(p.tab), { enabled: busy || Boolean(p.auto) }))
+      .child(this.button(t, "stop", "stop", "Stop", () => P.stop(p.tab), { enabled: busy || Boolean(p.auto) || p.phase === "commit_wait" }))
       : h_flex().flex_1().min_w(0).gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().text_size(11.8).text_color(t.dim)
           .child(this.starting ? "Starting…" : "No pair or team in this tab"))
