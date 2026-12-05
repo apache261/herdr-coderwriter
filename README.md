@@ -249,10 +249,11 @@ Everything goes in `.coderwriter/` in the pair's folder, which is added to the r
 
 - Starts the agents and sends them messages with Herdr's `hc` (`hc run`, `hc send`, `hc wait`),
   and places a team's panes with Herdr's `terminal.keep` and `pane.swap`. Each agent starts
-  through `sh`, which first asks your shell for its `PATH` (`$SHELL -lic`, plus `-ic` for bash;
-  `-ic` for csh/tcsh; detached from the terminal with `setsid`, killed after 5 seconds each) and
-  puts those entries ahead of Herdr's, so tools your shell profile or rc sets up (nvm's `node`,
-  for plugin hooks) are found.
+  through your shell, so tools your shell profile or rc sets up (nvm's `node`, for plugin hooks)
+  are found: with zsh or bash, `sh` execs `$SHELL -lic 'exec "$@"'`, which execs the agent in the
+  same process, as Herdr's own launcher does. With other shells, `sh` first asks your shell for
+  its `PATH` (`-ic` for csh/tcsh; detached from the terminal with `setsid` where there is one,
+  killed after 5 seconds) and puts those entries ahead of Herdr's.
 - Own git worktree: `git worktree add -b cw/<task>-<id> <path> HEAD` in the folder's repo
   (reading `worktrees.directory` from Herdr's `settings.json`), then `space.new` there. The
   dialog runs `git rev-parse` and `git status --porcelain` in the folder to say what will happen.

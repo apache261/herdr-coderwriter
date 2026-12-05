@@ -212,7 +212,13 @@ if [ -n "$SHELL" ]; then
   set +f
 fi
 exec "$@"`;
-export const withShellPath = (argv) => (argv.length ? ["sh", "-c", PATH_LOADER, "sh", ...argv] : argv);
+// zsh and bash: become the person's login + interactive shell, then exec the agent in the same
+// process, as Herdr's own launcher does. Running that shell as a child (PATH_LOADER) lets it take
+// the terminal's foreground process group and keep it where there is no setsid (macOS): the agent
+// then sits in a background group, can't set raw mode, and every mouse or focus report is echoed
+// into its prompt as text (^[[<35;…M). Other shells keep PATH_LOADER.
+const VIA_SHELL = 'case "$SHELL" in */zsh|*/bash) exec "$SHELL" -lic \'exec "$@"\' "$SHELL" "$@" ;; esac;' + PATH_LOADER;
+export const withShellPath = (argv) => (argv.length ? ["sh", "-c", VIA_SHELL, "sh", ...argv] : argv);
 
 // The argv a pair starts an agent with: its base command plus the person's flags, plus
 // (with a role) that role's model and effort.
