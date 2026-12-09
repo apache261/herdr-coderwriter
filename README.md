@@ -11,12 +11,13 @@ work before you see it.
   **Docs writer** brings the documentation up to date, and the PM writes a report.
 
 Nothing is committed by the writer, tester, reviewer, PM, or docs writer: the work stays
-uncommitted through every review round. An optional **Git committer** agent (on by default,
-available in both Pair and Team) steps in once the work is approved—or whenever you press
-**Commit**—to ask which branch to commit or branch out to and where to merge, then handles
-`git checkout`, branching, local `git commit`, and local `git merge` (never `git push`). By
-default work happens in a **git worktree of its own** (a new branch from your last commit), so
-your working copy is never touched.
+uncommitted through every review round. Once the work is approved (and after the PM's report
+in Team mode)—or whenever you press **Handover**—a **Handover** dialog opens, pre-targeted to
+the branch you originally started from (e.g. `S261109`) or any other local/new branch you pick,
+and deterministically either **commits & merges** locally or **applies the diff as uncommitted
+changes** onto that branch (never `git push`). By default work happens in a **git worktree of
+its own** (a new branch from your last commit), so your working copy is never touched until you
+hand over.
 
 ![coderwriter](preview.png)
 
@@ -58,7 +59,7 @@ You ─task─▶ PM ─(asks you if unclear)─▶ plan ─▶ you approve
                                    ▲                                       │
                                    └────── every failure, in one note ◀────┘
               all subtasks pass ─▶ final check of the whole change (same checks, same loop)
-                                ─▶ Docs writer ─▶ PM's report ─▶ offer of a full audit
+                                ─▶ Docs writer ─▶ PM's report ─▶ Handover dialog
 ```
 
 - **PM** reads the repository, asks you what's unclear in its pane, and writes
@@ -133,17 +134,20 @@ You ─task─▶ PM ─(asks you if unclear)─▶ plan ─▶ you approve
   without its file (a review or check with no `VERDICT` line, the PM's report, the docs
   writer's notes) is reminded once before the round counts it as missing.
 - **The bar follows the shown tab**: in a pair's or team's tab it shows only that one's
-  status and **Review**, **Feedback**, **Plan**, **Audit**, **Commit**, **Auto**, **Stop**.
-- **Git committer** (optional, on by default for both Pair and Team; a switch in its row):
-  spawned on demand once the work is approved (or anytime from **Commit** in the bar). Because
-  worktrees start on a temporary `cw/...` branch, it always inspects `git status`, `git branch -a`,
-  and `git worktree list` and **asks you in its pane first**—which branch to commit or branch out
-  to, whether and which target branch to merge into, and the commit message—before running any
-  git command. It handles `git checkout`, `git checkout -b`, staging (excluding `.coderwriter/`),
-  local `git commit`, and local `git merge` (including merging into a branch checked out in the
-  main repository worktree only if that working copy is clean), never runs `git push` unless
-  explicitly asked, syncs coderwriter's git integrity baseline afterward, and writes a summary to
-  `.coderwriter/commit.md` (shown under **Commit** in the Reviews panel).
+  status and **Review**, **Feedback**, **Plan**, **Audit**, **Handover**, **Auto**, **Stop**.
+- **Handover** (both Pair and Team): opens automatically once the work is approved (and after
+  the PM's report in Team mode), or anytime from **Handover** in the bar. Shows the PM's report
+  (or changed files), remembers the original branch you checked out from (e.g. `S261109`) as
+  the default target, lets you pick another local branch or type a new one, and runs local git
+  deterministically (never `git push`):
+  - **Commit & merge**: commits the changes (excluding `.coderwriter/`) and merges them into
+    the target branch (into the main repo's worktree if checked out there and clean, via a
+    temporary worktree if unchecked-out, or creates a new local branch; aborts cleanly on any
+    conflict).
+  - **Apply uncommitted**: applies the binary-safe diff (including new and deleted files) as
+    uncommitted changes onto a target branch's working copy after an atomic `git apply --check`.
+  Writes a summary to `.coderwriter/handover.md` (shown under **Handover** in the Reviews
+  panel) and syncs coderwriter's git integrity baseline afterward.
 - **Any agent per role, with its own model and effort**: any agent Herdr knows and finds
   installed (Claude Code, Codex, Gemini CLI, Antigravity `agy`, Copilot, …), a custom model,
   or **Command** (a command line of your own). Each role has per-agent tuning added to its
@@ -158,7 +162,6 @@ You ─task─▶ PM ─(asks you if unclear)─▶ plan ─▶ you approve
   | Tester | sonnet | medium | writing tests is well specified |
   | Reviewer | opus | high | finding bugs and security holes pays off most |
   | Docs writer | sonnet | low | prose from a known change |
-  | Git committer | sonnet | low | interactive local git branch, commit, and merge |
 
   A Command replaces the launch flags, so add the ones you want. Use agents Herdr shows a
   status for: coderwriter waits for each turn to end by it.
@@ -225,7 +228,7 @@ removes it.
 
 Keys (optional, in `~/.config/herdr-app/keys.json`): `coderwriter.new` (the dialog),
 `coderwriter.team` (Team on or off for the next one), `coderwriter.review`,
-`coderwriter.feedback`, `coderwriter.commit`, `coderwriter.auto`, `coderwriter.stop`,
+`coderwriter.feedback`, `coderwriter.show-handover`, `coderwriter.auto`, `coderwriter.stop`,
 `coderwriter.show-plan`, `coderwriter.show-audit`.
 
 ## What it writes
@@ -242,7 +245,7 @@ Everything goes in `.coderwriter/` in the pair's folder, which is added to the r
 | `progress.md` | each approved subtask: its files changed and the coder's notes |
 | `plan.md`, `report.md` | the team PM's plan and final report |
 | `docs.md` | what the docs writer updated |
-| `commit.md` | what the git committer branched, committed, and merged locally |
+| `handover.md` | what Handover merged or applied locally |
 | `security-audit/` | the security audit's working files |
 
 ## What it runs and reads

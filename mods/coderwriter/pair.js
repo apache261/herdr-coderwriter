@@ -19,7 +19,6 @@ export const RECOMMENDED = {
   tester: { agent: "claude", model: "sonnet", effort: "medium" },
   reviewer: { agent: "claude", model: "opus", effort: "high" },
   docs: { agent: "claude", model: "sonnet", effort: "low" },
-  committer: { agent: "claude", model: "sonnet", effort: "low" },
 };
 export const MODELS = {
   claude: ["", "opus", "sonnet", "haiku"],
@@ -81,11 +80,11 @@ export const REVIEW_DIR = ".coderwriter";
 
 export function prefs() {
   const raw = shared(PREFS) ?? {};
-  const p = { writer: "claude", reviewer: "claude", max: 3, auto: true, oneShot: false, lens: false, team: false, tester: "claude", pm: "claude", docs: "claude", docsOn: true, committer: "claude", committerOn: true, worktree: true, turnLimit: 30, ...raw, ...(raw.autoDefault ? {} : { auto: true }) };
+  const p = { writer: "claude", reviewer: "claude", max: 3, auto: true, oneShot: false, lens: false, team: false, tester: "claude", pm: "claude", docs: "claude", docsOn: true, worktree: true, turnLimit: 30, ...raw, ...(raw.autoDefault ? {} : { auto: true }) };
   p.flags = { claude: "", codex: "", gemini: "", antigravity: "", ...(p.flags ?? {}) };
   p.menu = { claude: false, codex: false, gemini: false, antigravity: false, ...(p.menu ?? {}) };
   p.models = Array.isArray(p.models) ? p.models : [];
-  p.commands = { writer: "", reviewer: "", tester: "", pm: "", docs: "", committer: "", ...(p.commands ?? {}) };
+  p.commands = { writer: "", reviewer: "", tester: "", pm: "", docs: "", ...(p.commands ?? {}) };
   p.tune = Object.fromEntries(Object.entries(RECOMMENDED).map(([role, d]) => [role, { model: d.model, effort: d.effort, ...(p.tune?.[role] ?? {}) }]));
   p.tests = p.tests && typeof p.tests === "object" ? p.tests : {};
   return p;
@@ -743,7 +742,7 @@ async function teamRound(tab, g) {
 // subtasks to the coder one by one, each through the team's rounds until approved, and the
 // PM writes .coderwriter/report.md at the end. The PM only plans and reports: the hand-offs
 // are this code, so a confused agent can't derail them.
-export const PLAN = `${REVIEW_DIR}/plan.md`, REPORT = `${REVIEW_DIR}/report.md`, DOCS = `${REVIEW_DIR}/docs.md`, COMMIT_NOTES = `${REVIEW_DIR}/commit.md`;
+export const PLAN = `${REVIEW_DIR}/plan.md`, REPORT = `${REVIEW_DIR}/report.md`, DOCS = `${REVIEW_DIR}/docs.md`, HANDOVER = `${REVIEW_DIR}/handover.md`;
 // What each approved subtask changed, and the coder's notes on it: written by coderwriter,
 // read by agents whose conversation was cleared for the next subtask, and by the PM's report.
 export const PROGRESS = `${REVIEW_DIR}/progress.md`;
@@ -767,23 +766,12 @@ const PM_RULES = `You NEVER write code, edit project files, or spawn subagents, 
 const PAIR = "a coderwriter writer/reviewer pair working in this folder: a WRITER makes the changes and leaves them uncommitted, " +
   `and a REVIEWER checks them each round and writes its verdict and findings to ${REVIEW_DIR}/review-<n>.md. ` +
   "coderwriter, a program, hands the work between you.";
-const COMMITTER_CHARTER = `You are the GIT COMMITTER in coderwriter. You handle the local git workflow (inspecting status/branches/worktrees, ` +
-  `git checkout, branching out with git checkout -b or renaming the worktree branch, staging, local git commit, and local git merge). ` +
-  `RULES: 1) ALWAYS ask the user BEFORE running any branch, checkout, commit, or merge command: show the current branch, worktree/main repo state, ` +
-  `and changed files, then ask which branch to commit or branch out to, whether and which target branch to merge into, and confirm the commit message. ` +
-  `Wait for the user's reply before changing git state. ` +
-  `2) Worktrees: git forbids checking out a branch already checked out in another worktree; if merging into such a branch, check that worktree's ` +
-  `\`git -C <path> status --porcelain\` first and merge there ONLY if clean (if dirty, warn the user and stop—never stash, overwrite, or reset their files). ` +
-  `3) LOCAL ONLY: NEVER run \`git push\`, \`git push --force\`, \`git reset --hard\`, \`git clean -fd\`, or delete branches/worktrees unless the user explicitly asks. ` +
-  `4) Never stage or commit \`${REVIEW_DIR}/\`. Never edit source code (if a merge has conflicts, stop and ask the user how to resolve them). ` +
-  `5) Once done, write a short summary (branch, commit SHA, merge result) to ${COMMIT_NOTES} and stop.`;
 export const PAIR_CHARTERS = {
   writer: `You are the WRITER in ${PAIR} You make the changes in this folder and leave them uncommitted. ` +
     `Keep edits strictly scoped to the task: never delete or rewrite unrelated files, and never delete or skip existing tests to make tests pass. ` +
     `After each review, read ${REVIEW_DIR}/review-<n>.md and address its findings.` + ALWAYS,
   reviewer: `You are the REVIEWER in ${PAIR} Each round you review the writer's uncommitted changes and write your verdict and ` +
     `numbered findings to ${REVIEW_DIR}/review-<n>.md. You NEVER edit project files (you may only write inside ${REVIEW_DIR}/).` + ALWAYS,
-  committer: COMMITTER_CHARTER,
 };
 export const CHARTERS = {
   writer: `You are the CODER in ${TEAM} You make the changes in this folder and leave them uncommitted. Test files belong to the ` +
@@ -797,7 +785,6 @@ export const CHARTERS = {
   pm: `You are the PM in ${TEAM} You plan (${PLAN}) and, when everything is approved, report (${REPORT}). ${PM_RULES}`,
   docs: `You are the DOCS WRITER in ${TEAM} Once the work is approved you update the documentation to match it. ` +
     `Edit documentation only, never code or tests.` + ALWAYS,
-  committer: COMMITTER_CHARTER,
 };
 // Antigravity (agy) loads custom agents from ~/.gemini/config/agents/<name>/agent.md.
 // For the PM role, an explicit tool allowlist removes invoke_subagent / define_subagent /
@@ -925,13 +912,16 @@ const pmGuardBrief = (files, reverted = false) => `STOP: You (or a subagent you 
   `, then write only ${PLAN} (if ready) and stop.`;
 function reportBrief(p) {
   const n = p.plan.tasks.length;
+  const branchCtx = p.worktree
+    ? ` This work is on worktree branch \`${p.worktree.branch}\`${p.sourceBranch ? ` (branched from \`${p.sourceBranch}\`)` : ""}; right after your report, coderwriter opens the Handover dialog so the user can merge or apply it to \`${p.sourceBranch ?? "their target branch"}\` or another branch.`
+    : "";
   return `You are the PM (planner and reporter only; do NOT edit code or spawn subagents). ` +
     `All ${n} subtask${n === 1 ? "" : "s"} of ${PLAN} passed the team's checks (tester, test command, quality, security)` +
     (n > 1 ? `, one by one and then together in a final check of the whole change. ` : ". ") +
     (roleOf(p, "docs") ? `The docs writer updated the documentation (see ${DOCS}). ` : "") +
-    `Write a short report for the user to ${REPORT}: for each subtask what was done (see ${PROGRESS}, the reports in ` +
+    `Write a concise client handover report to ${REPORT}: for each subtask what was done (see ${PROGRESS}, the reports in ` +
     `${REVIEW_DIR}/round-*/ and git diff), the tests added, anything still open or worth a second look, and what to check before ` +
-    `committing. Change no file except ${REPORT}.${FINISH} Then stop.`;
+    `merging.${branchCtx} Change no file except ${REPORT}.${FINISH} Then stop.`;
 }
 // The plan's subtasks: [{ title, body }] from its "## <n>. <title>" headings.
 export function planTasks(text) {
@@ -1305,34 +1295,215 @@ async function afterApproval(tab, g) {
   return "done";
 }
 
-// ---- the git committer ----------------------------------------------------------
-// An optional agent (available in both Pair and Team) that handles local git workflow
-// (checkout, branching out, local commit, and local merge). Always asks the user first
-// which branch to commit/branch out to and where to merge, and never pushes remotely.
-export function committerBrief(p) {
-  const location = p.worktree
-    ? `This session is in a git worktree at \`${p.worktree.path}\` on branch \`${p.worktree.branch}\` ` +
-      `(main repository: \`${p.sourceFolder}\`). Remember: git forbids checking out a branch already checked out in another worktree; ` +
-      `if the user wants to merge into a branch checked out in \`${p.sourceFolder}\`, check \`git -C "${p.sourceFolder}" status --porcelain\` first ` +
-      `and merge there ONLY if it is clean (if dirty, stop and warn the user).`
-    : `This session is in \`${p.folder}\` (branch \`${p.baseBranch ?? "unknown"}\`).`;
-  const context = p.kind === "team"
-    ? ` Team notes if present: ${PLAN}, ${REPORT}${roleOf(p, "docs") ? `, ${DOCS}` : ""}.`
-    : "";
-  return `You are the GIT COMMITTER.${p.task ? ` The task was: ${p.task.replace(/\s+/g, " ")}.` : ""} ${location}${context} ` +
-    `Worktrees often start on a temporary branch (e.g. cw/...), so NEVER assume the branch or merge target. ` +
-    `Step 1: Inspect \`git status\`, \`git diff --stat\`, \`git branch -a\`, and \`git worktree list\` (ignore \`${REVIEW_DIR}/\`). ` +
-    `Step 2: Present a short summary of the current branch, worktree/main repo state, and changed files, then ALWAYS ask the user here in this pane and wait for their answer: ` +
-    `(a) what branch to commit on (keep current branch, rename it, or branch out with \`git checkout -b <name>\`), ` +
-    `(b) whether and which target branch to merge into, and ` +
-    `(c) confirm the proposed commit message. Do NOT run checkout, branch, commit, or merge before the user answers. ` +
-    `Step 3: After the user answers, perform the requested local git steps (\`git checkout\` / branch out / \`git add\` excluding \`${REVIEW_DIR}/\` / \`git commit\` / local \`git merge\`). ` +
-    `LOCAL ONLY: never run \`git push\`, \`git reset --hard\`, or delete branches/worktrees unless the user explicitly asks. ` +
-    `Step 4: Write a short summary of what you did (branch, commit SHA, merge target/result) to \`${COMMIT_NOTES}\` and stop.`;
+// ---- handover (commit & merge, or apply uncommitted to target branch) -----------
+// Once work is approved (and after the PM's report in Team mode), coderwriter opens the
+// Handover dialog so the user can merge or apply the changes onto the original checked-out
+// branch (e.g. S261109) or any other local branch, deterministically and locally only.
+const INSPECT_HANDOVER = [
+  'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 3',
+  'top=$(git rev-parse --show-toplevel 2>/dev/null)',
+  'cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")',
+  'head=$(git rev-parse -q --verify HEAD 2>/dev/null || echo "")',
+  'ahead=0',
+  'if [ -n "$2" ] && [ -n "$head" ]; then',
+  '  ahead=$(git rev-list --count "$2..HEAD" 2>/dev/null || echo 0)',
+  'fi',
+  'printf "TOP\\t%s\\nCUR\\t%s\\nHEAD\\t%s\\nAHEAD\\t%s\\n" "$top" "$cur" "$head" "$ahead"',
+  'git for-each-ref --format="BR\t%(refname:short)" refs/heads',
+  'wt=""',
+  'git worktree list --porcelain | while IFS= read -r line; do',
+  '  case "$line" in',
+  '    "worktree "*) wt=${line#worktree } ;;',
+  '    "branch refs/heads/"*)',
+  '      br=${line#branch refs/heads/}',
+  '      d=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d " ")',
+  '      printf "WT\\t%s\\t%s\\t%s\\n" "$br" "$d" "$wt"',
+  '      ;;',
+  '  esac',
+  'done',
+  'git -C "$top" status --porcelain -- . ":(exclude)$1" 2>/dev/null | while IFS= read -r s; do',
+  '  [ -n "$s" ] && printf "ST\\t%s\\n" "$s"',
+  'done',
+].join("\n");
+
+const HANDOVER_MERGE = [
+  'set -e',
+  'rev="$1"; target="$2"; msg="$3"; is_wt="$4"',
+  'top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Not a git repository" >&2; exit 1; }',
+  'cd "$top"',
+  'case "$target" in ""|-*) echo "Invalid branch name: $target" >&2; exit 1 ;; esac',
+  'git check-ref-format --branch "$target" >/dev/null 2>&1 || { echo "Invalid branch name: $target" >&2; exit 1; }',
+  'cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)',
+  '[ -n "$cur" ] || { echo "Detached HEAD: checkout a branch before merging" >&2; exit 1; }',
+  'target_exists=0',
+  'if git show-ref --verify --quiet "refs/heads/$target"; then target_exists=1; fi',
+  'target_wt=""; cur_wt=""',
+  'while IFS= read -r line; do',
+  '  case "$line" in',
+  '    "worktree "*) cur_wt=${line#worktree } ;;',
+  '    "branch refs/heads/$target") target_wt="$cur_wt" ;;',
+  '  esac',
+  'done <<EOF',
+  '$(git worktree list --porcelain)',
+  'EOF',
+  'dirty=$(git status --porcelain -- . ":(exclude)$rev")',
+  'ahead=0',
+  'if [ "$target_exists" -eq 1 ]; then',
+  '  ahead=$(git rev-list --count "$target..HEAD" 2>/dev/null || echo 0)',
+  'fi',
+  'if [ -z "$dirty" ] && [ "$target" = "$cur" ]; then',
+  '  echo "Nothing to commit: working copy on $cur is already clean." >&2; exit 1',
+  'fi',
+  'if [ -z "$dirty" ] && [ "$target_exists" -eq 1 ] && [ "$ahead" -eq 0 ]; then',
+  '  echo "Nothing to merge: $cur has no uncommitted changes or new commits ahead of $target." >&2; exit 1',
+  'fi',
+  'if [ -n "$target_wt" ] && [ "$target" != "$cur" ]; then',
+  '  tw_dirty=$(git -C "$target_wt" status --porcelain 2>/dev/null)',
+  '  if [ -n "$tw_dirty" ]; then',
+  '    echo "Cannot merge into $target: its working copy ($target_wt) has uncommitted changes. Commit or stash them there first, then retry Handover." >&2; exit 1',
+  '  fi',
+  'fi',
+  'if [ "$is_wt" != "1" ] && [ "$target" != "$cur" ]; then',
+  '  if [ "$target_exists" -eq 0 ]; then',
+  '    git checkout -b "$target" >&2; cur="$target"; target_exists=1',
+  '  elif [ -z "$target_wt" ]; then',
+  '    git checkout "$target" >&2; cur="$target"',
+  '  fi',
+  'fi',
+  'committed=0',
+  'if [ -n "$dirty" ]; then',
+  '  [ -n "$msg" ] || { echo "Commit message is required." >&2; exit 1; }',
+  '  git add -A -- . ":(exclude)$rev"',
+  '  git reset -q -- "$rev" >/dev/null 2>&1 || true',
+  '  if ! git diff --cached --quiet; then',
+  '    git commit -m "$msg" >&2',
+  '    committed=1',
+  '  fi',
+  'fi',
+  'src_sha=$(git rev-parse HEAD)',
+  'merged_into=""; merged_path="$top"',
+  'if [ "$target" = "$cur" ]; then',
+  '  merged_into="committed"',
+  'elif [ "$target_exists" -eq 0 ]; then',
+  '  git branch "$target" "$src_sha" >&2',
+  '  merged_into="created"; merged_path=""',
+  'elif [ -n "$target_wt" ]; then',
+  '  if ! git -C "$target_wt" merge --no-edit "$cur" >&2; then',
+  '    git -C "$target_wt" merge --abort >/dev/null 2>&1 || true',
+  '    echo "Merge conflict merging $cur into $target ($target_wt). Aborted cleanly; your commit ($src_sha) is safely on $cur." >&2; exit 1',
+  '  fi',
+  '  merged_into="merged"; merged_path="$target_wt"',
+  'else',
+  '  tmpbase=$(mktemp -d); tmpwt="$tmpbase/wt"',
+  '  cleanup() { git worktree remove --force "$tmpwt" >/dev/null 2>&1 || true; rm -rf "$tmpbase"; }',
+  '  trap cleanup EXIT',
+  '  git worktree add -q "$tmpwt" "$target" >&2',
+  '  if ! git -C "$tmpwt" merge --no-edit "$cur" >&2; then',
+  '    git -C "$tmpwt" merge --abort >/dev/null 2>&1 || true',
+  '    echo "Merge conflict merging $cur into $target. Aborted cleanly; your commit ($src_sha) is safely on $cur." >&2; exit 1',
+  '  fi',
+  '  merged_into="merged"; merged_path=""',
+  'fi',
+  'target_sha=$(git rev-parse "refs/heads/$target")',
+  'printf "ACTION\\t%s\\nTARGET\\t%s\\nSRC_BRANCH\\t%s\\nSRC_SHA\\t%s\\nTARGET_SHA\\t%s\\nCOMMITTED\\t%s\\nPATH\\t%s\\n" "$merged_into" "$target" "$cur" "$src_sha" "$target_sha" "$committed" "$merged_path"',
+].join("\n");
+
+const HANDOVER_APPLY = [
+  'set -e',
+  'rev="$1"; target="$2"',
+  'top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Not a git repository" >&2; exit 1; }',
+  'cd "$top"',
+  'case "$target" in ""|-*) echo "Invalid branch name: $target" >&2; exit 1 ;; esac',
+  'git check-ref-format --branch "$target" >/dev/null 2>&1 || { echo "Invalid branch name: $target" >&2; exit 1; }',
+  'cur=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)',
+  'target_wt=""; cur_wt=""',
+  'while IFS= read -r line; do',
+  '  case "$line" in',
+  '    "worktree "*) cur_wt=${line#worktree } ;;',
+  '    "branch refs/heads/$target") target_wt="$cur_wt" ;;',
+  '  esac',
+  'done <<EOF',
+  '$(git worktree list --porcelain)',
+  'EOF',
+  '[ -n "$target_wt" ] || { echo "Branch $target is not checked out in any worktree. Use Commit & merge to deliver into $target." >&2; exit 1; }',
+  'if [ "$target_wt" = "$top" ]; then',
+  '  echo "Changes are already in the working copy of $target ($top)." >&2; exit 1',
+  'fi',
+  'idx=$(mktemp); patch=$(mktemp)',
+  'cleanup() { rm -f "$idx" "$patch"; }',
+  'trap cleanup EXIT',
+  'real=$(git rev-parse --path-format=absolute --git-path index)',
+  'if [ -f "$real" ]; then cp -p "$real" "$idx"; else rm -f "$idx"; fi',
+  'GIT_INDEX_FILE="$idx" git add -A -- . ":(exclude)$rev" >/dev/null 2>&1',
+  'GIT_INDEX_FILE="$idx" git reset -q -- "$rev" >/dev/null 2>&1 || true',
+  'tree=$(GIT_INDEX_FILE="$idx" git write-tree)',
+  'base=$(git merge-base "$target" HEAD 2>/dev/null || git rev-parse HEAD)',
+  'git diff --binary "$base" "$tree" -- . ":(exclude)$rev" > "$patch"',
+  'if [ ! -s "$patch" ]; then',
+  '  echo "Nothing to apply: no differences from $target." >&2; exit 1',
+  'fi',
+  'if ! git -C "$target_wt" apply --check "$patch" >&2; then',
+  '  echo "Cannot apply cleanly onto $target ($target_wt): target has conflicting edits or files. Use Commit & merge or resolve manually." >&2; exit 1',
+  'fi',
+  'git -C "$target_wt" apply "$patch" >&2',
+  'files=$(git diff --name-only "$base" "$tree" -- . ":(exclude)$rev" | wc -l | tr -d " ")',
+  'printf "ACTION\\tapplied\\nTARGET\\t%s\\nSRC_BRANCH\\t%s\\nFILES\\t%s\\nPATH\\t%s\\n" "$target" "$cur" "$files" "$target_wt"',
+].join("\n");
+
+export const HANDOVER_SCRIPTS = { inspect: INSPECT_HANDOVER, merge: HANDOVER_MERGE, apply: HANDOVER_APPLY };
+
+export function parseHandoverInspect(stdout) {
+  const info = { repo: true, top: "", currentBranch: null, head: null, ahead: 0, branches: [], worktrees: {}, status: [] };
+  for (const line of (stdout ?? "").split("\n")) {
+    if (!line) continue;
+    const [tag, ...rest] = line.split("\t");
+    if (tag === "TOP") info.top = rest.join("\t").trim();
+    else if (tag === "CUR") info.currentBranch = rest[0]?.trim() || null;
+    else if (tag === "HEAD") info.head = rest[0]?.trim() || null;
+    else if (tag === "AHEAD") info.ahead = Number(rest[0]) || 0;
+    else if (tag === "BR" && rest[0]) info.branches.push(rest[0].trim());
+    else if (tag === "WT" && rest[0]) info.worktrees[rest[0].trim()] = { dirty: Number(rest[1]) || 0, path: rest.slice(2).join("\t").trim() };
+    else if (tag === "ST") info.status.push(rest.join("\t"));
+  }
+  return info;
 }
-async function readCommitNotes(p) {
-  try { return await readTextFile(join(p.folder, COMMIT_NOTES), where(p)); } catch { return null; }
+
+export function pickDefaultTarget(info, p = null) {
+  const branches = info?.branches ?? [];
+  const cur = info?.currentBranch ?? null;
+  if (p?.sourceBranch && branches.includes(p.sourceBranch)) return p.sourceBranch;
+  if (p?.sourceFolder) {
+    const norm = (s) => (s ?? "").replace(/\/+$/, "");
+    const found = Object.entries(info?.worktrees ?? {}).find(([, w]) => norm(w.path) === norm(p.sourceFolder));
+    if (found?.[0]) return found[0];
+  }
+  const other = branches.find((b) => b !== cur && !b.startsWith("cw/"));
+  return other ?? cur ?? branches[0] ?? "";
 }
+
+function parseKeyVal(stdout) {
+  const out = {};
+  for (const line of (stdout ?? "").split("\n")) {
+    if (!line) continue;
+    const i = line.indexOf("\t");
+    if (i > 0) out[line.slice(0, i)] = line.slice(i + 1).trim();
+  }
+  return out;
+}
+
+export function askHandover(tab) {
+  openOverlay({ mod: "coderwriter", kind: "dialog", width: 640, height: 640, props: { role: "handover", tab } });
+}
+
+export async function inspectHandover(p) {
+  if (!p?.folder) return { repo: false };
+  const r = await sh(p, INSPECT_HANDOVER, [REVIEW_DIR, p.baseHead ?? ""], 15000).catch(() => null);
+  if (!r || r.code !== 0) return { repo: false };
+  const info = parseHandoverInspect(r.stdout);
+  info.defaultTarget = pickDefaultTarget(info, p);
+  return info;
+}
+
 async function syncGitHead(tab) {
   const p = pair(tab);
   if (!p) return null;
@@ -1342,105 +1513,61 @@ async function syncGitHead(tab) {
   update(tab, { baseHead: cur.head, baseBranch: cur.branch, ...(p.worktree ? { worktree: wt } : {}) });
   return cur;
 }
-async function ensureCommitter(tab, agent) {
-  const p = pair(tab);
-  const existing = roleOf(p, "committer");
-  if (existing?.t) {
-    const s = status(existing.t);
-    if (s.state !== "gone" && s.state !== "finished") {
-      if (!hasPane(existing.t)) {
-        const anchor = roleOf(p, "docs")?.t ?? p.reviewer?.t ?? p.writer?.t;
-        if (anchor && hasPane(anchor)) await placePane(existing.t, anchor, "down", false);
-        else { run("terminal.keep", { terminal: existing.t, place: "right" }); await waitPane(existing.t); }
-      }
-      run("pane.focus", { terminal: existing.t });
-      return existing;
+
+export function handover(tab, { targetBranch, mode = "merge", message = "" } = {}) {
+  return job(tab, async (g) => {
+    const p = pair(tab);
+    if (!p) throw new Error("This pair is gone");
+    const target = (targetBranch ?? "").trim();
+    if (!target) throw new Error("Choose a target branch");
+    const msg = (message ?? "").trim() || (p.task ?? "").split("\n")[0].trim() || "Handover from coderwriter";
+    update(tab, { auto: false, phase: "handing_over", pauseReason: null,
+      note: mode === "apply" ? `Applying changes to ${target}…` : `Committing & merging into ${target}…` });
+    const r = mode === "apply"
+      ? await sh(p, HANDOVER_APPLY, [REVIEW_DIR, target], 120000)
+      : await sh(p, HANDOVER_MERGE, [REVIEW_DIR, target, msg, p.worktree ? "1" : "0"], 120000);
+    if (gen[tab] !== g) throw new Cancelled();
+    if (r.code !== 0) {
+      const err = (r.stderr || r.stdout || "Handover failed").trim().split("\n").filter(Boolean).pop();
+      throw new Error(err || "Handover failed");
     }
-  }
-  const spec = agent ?? p.committerSpec;
-  if (!spec) throw new Error("No committer agent configured");
-  const machine = p.machine ?? null;
-  const strip = (id) => (machine && id.startsWith(machine + "/") ? id.slice(machine.length + 1) : id);
-  const t = await launchRole({
-    spaceId: strip(p.space ?? ""), rawTab: strip(p.tab), machine, folder: p.folder,
-    role: "committer", agent: spec, inTab: false, team: p.kind === "team", oneShot: false, agyPmAgent: false,
+    const kv = parseKeyVal(r.stdout);
+    const action = kv.ACTION || (mode === "apply" ? "applied" : "merged");
+    const sha = shortSha(kv.TARGET_SHA || kv.SRC_SHA);
+    const summaryLine = action === "applied"
+      ? `Applied ${kv.FILES || "?"} file(s) as uncommitted changes onto ${kv.TARGET || target}`
+      : action === "created"
+      ? `Created branch ${kv.TARGET || target} at ${sha}`
+      : action === "committed"
+      ? `Committed on ${kv.TARGET || target} (${sha})`
+      : `Merged ${kv.SRC_BRANCH || p.worktree?.branch || "changes"} into ${kv.TARGET || target} (${sha})`;
+    const doc = [
+      "# Handover",
+      "",
+      `- **Mode:** ${mode === "apply" ? "Apply uncommitted" : "Commit & merge"}`,
+      `- **Source branch:** \`${kv.SRC_BRANCH || p.worktree?.branch || p.baseBranch || "unknown"}\``,
+      `- **Target branch:** \`${kv.TARGET || target}\``,
+      `- **Result:** ${summaryLine}`,
+      ...(kv.PATH ? [`- **Working copy:** \`${kv.PATH}\``] : []),
+      ...(mode !== "apply" ? [`- **Commit message:** ${msg}`] : []),
+      "",
+    ].join("\n");
+    await sh(p, 'mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1"', [HANDOVER, doc]).catch(() => null);
+    await syncGitHead(tab);
+    update(tab, { phase: "handed_over", pauseReason: null, handover: { action, mode, target: kv.TARGET || target, sha: kv.TARGET_SHA || kv.SRC_SHA || null, path: kv.PATH || null, at: Date.now() }, note: summaryLine });
+    notify({ title: "coderwriter: handed over", body: summaryLine, level: "success", action: { name: "tab.select", args: { id: tab } } });
   });
-  const entry = { agent: spec.key, name: spec.name, t };
-  update(tab, { roles: { ...(pair(tab).roles ?? {}), committer: entry }, committerSpec: { key: spec.key, name: spec.name, run: spec.run ?? null, command: spec.command ?? null } });
-  const anchor = roleOf(pair(tab), "docs")?.t ?? pair(tab).reviewer?.t ?? pair(tab).writer?.t;
-  try {
-    if (anchor && hasPane(anchor)) await placePane(t, anchor, "down", false);
-  } catch { /* placed below */ }
-  if (!hasPane(t)) { run("terminal.keep", { terminal: t, place: "right" }); await waitPane(t); }
-  run("pane.focus", { terminal: t });
-  return entry;
 }
-async function waitCommit(tab, g, beforeNotes, beforeHead) {
-  let told = false, sawWork = false;
-  for (;;) {
-    if (gen[tab] !== g) throw new Cancelled();
-    const p = pair(tab), cm = roleOf(p, "committer");
-    const s = status(cm?.t);
-    if (s.state === "gone" || s.state === "finished") {
-      await syncGitHead(tab);
-      update(tab, { phase: "idle", note: "Committer pane closed" });
-      return;
-    }
-    if (s.status === "working") {
-      sawWork = true;
-      if (p.phase !== "committing") update(tab, { phase: "committing", note: "Committer is running git commands" });
-      await sleep(2000);
-      continue;
-    }
-    const notes = await readCommitNotes(p);
-    const cur = await gitHeadInfo(p);
-    if (gen[tab] !== g) throw new Cancelled();
-    const notesChanged = notes != null && notes !== beforeNotes;
-    const gitChanged = Boolean(cur && beforeHead && (cur.head !== beforeHead.head || cur.branch !== beforeHead.branch));
-    if (notesChanged || gitChanged) {
-      await syncGitHead(tab);
-      const branch = cur?.branch && cur.branch !== "HEAD" ? cur.branch : null;
-      update(tab, { phase: "committed", pauseReason: null, note: branch ? `Committed locally on ${branch}` : "Local git commit complete" });
-      notify({ title: "coderwriter: committed", body: branch ? `Local git complete on ${branch}.` : "Local git commit complete.",
-        level: "success", action: { name: "tab.select", args: { id: tab } } });
-      return;
-    }
-    if (!told && ["idle", "done", "blocked", "error"].includes(s.status)) {
-      told = true;
-      update(tab, { phase: "commit_wait", note: "Committer asks where to commit/merge — answer in its pane" });
-      notify({ title: "coderwriter: choose branch to commit", body: "Answer the Committer in its pane (branch, merge target, local commit)",
-        level: "info", action: { name: "tab.select", args: { id: tab } } });
-    }
-    await sleep(2000);
-  }
-}
-async function runCommitter(tab, g, agent = null) {
+
+async function finishApproval(tab) {
   const p = pair(tab);
-  const beforeHead = await gitHeadInfo(p);
-  if (!beforeHead) throw new Error("Not a git repository: nothing to commit");
-  const beforeNotes = await readCommitNotes(p);
-  update(tab, { auto: false, phase: "committing", pauseReason: null, note: "Starting git committer" });
-  const cm = await ensureCommitter(tab, agent);
-  if (gen[tab] !== g) throw new Cancelled();
-  update(tab, { phase: "committing", note: "Committer is checking git state and will ask where to branch/merge" });
-  await say(tab, g, cm.t, "committer", committerBrief(pair(tab)));
-  await waitCommit(tab, g, beforeNotes, beforeHead);
-}
-async function finishApproval(tab, g) {
-  const p = pair(tab);
-  if (p?.committerOn && p.committerSpec && await gitHeadInfo(p)) {
-    await runCommitter(tab, g);
+  if (p && await gitHeadInfo(p)) {
+    const target = p.sourceBranch || p.baseBranch || "your target branch";
+    update(tab, { phase: "handover", note: `Ready for handover — merge or apply to ${target}` });
+    askHandover(tab);
   } else {
     askAudit(tab);
   }
-}
-function interruptCommit(tab) {
-  if (busy[tab] && pair(tab)?.phase === "commit_wait") { gen[tab] = (gen[tab] ?? 0) + 1; busy[tab] = false; return true; }
-  return pair(tab)?.phase === "commit_wait";
-}
-export function commit(tab, agent = null) {
-  interruptCommit(tab);
-  return job(tab, (g) => runCommitter(tab, g, agent));
 }
 const planRunning = (p) => Boolean(p?.plan?.approved && !p.plan.done);
 // Where the work is, for the "done" toasts of a pair in its own worktree.
@@ -1760,38 +1887,30 @@ async function loop(tab, g) {
 }
 
 export function review(tab) {
-  const fromCommit = interruptCommit(tab);
   const alert = pair(tab)?.safetyAlert;
   update(tab, { pauseReason: null, ...(alert?.sig ? { safetyAck: alert.sig, safetyAlert: null } : {}) });
   return job(tab, async (g) => {
-    if (fromCommit) await syncGitHead(tab);
     if (pair(tab)?.kind !== "team") {
       const v = await reviewRound(tab, g);
-      if (v === "approved") await finishApproval(tab, g);
+      if (v === "approved") await finishApproval(tab);
       return v;
     }
     const v = await teamRound(tab, g);
     if (v === "approved") {
       if (planRunning(pair(tab))) await afterApproval(tab, g);
-      else await finishApproval(tab, g);
+      else await finishApproval(tab);
     }
   });
 }
 export function audit(tab, kinds) {
   const ok = (kinds ?? []).filter((k) => AUDITS.includes(k));
   if (!ok.length) return;
-  const fromCommit = interruptCommit(tab);
   if (busy[tab]) { notify({ title: "coderwriter", body: "The pair is busy: press Audit again when it's done", level: "warning" }); return; }
-  return job(tab, async (g) => {
-    if (fromCommit) await syncGitHead(tab);
-    return reviewRound(tab, g, ok);
-  });
+  return job(tab, async (g) => reviewRound(tab, g, ok));
 }
 export function feedback(tab) {
-  const fromCommit = interruptCommit(tab);
   update(tab, { pauseReason: null });
   return job(tab, async (g) => {
-    if (fromCommit) await syncGitHead(tab);
     const p = pair(tab);
     if (p?.phase === "tests_failed") return fixTests(tab, g);
     return p?.round ? fixRound(tab, g) : Promise.reject(new Error("No review yet: send to review first"));
@@ -1807,10 +1926,9 @@ export function testNow(tab) {
   });
 }
 export function setAuto(tab, on) {
-  const fromCommit = on ? interruptCommit(tab) : false;
   const alert = on ? pair(tab)?.safetyAlert : null;
   update(tab, { auto: on, ...(on ? { pauseReason: null, repeatStreak: 0 } : {}), ...(alert?.sig ? { safetyAck: alert.sig, safetyAlert: null } : {}) });
-  if (on && !busy[tab]) job(tab, async (g) => { if (fromCommit) await syncGitHead(tab); await loop(tab, g); });
+  if (on && !busy[tab]) job(tab, (g) => loop(tab, g));
   if (!on) update(tab, { pauseReason: null, note: "Auto loop off" });
 }
 
@@ -1834,7 +1952,8 @@ async function excludeReviews(folder, machine) {
 // is uncommitted. Herdr's Remove worktree does that once you've taken what you want.
 const ADD_WORKTREE = 'dir="$1"; case "$dir" in "~") dir="$HOME" ;; "~/"*) dir="$HOME/${dir#"~/"}" ;; esac; ' +
   'top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "not a git repository" >&2; exit 3; }; ' +
-  'path="$dir/$(basename "$top")/$2"; git -C "$top" worktree add -q -b "$3" "$path" HEAD >&2 || exit 1; printf "%s" "$path"';
+  'orig=$(git -C "$top" symbolic-ref --quiet --short HEAD 2>/dev/null || true); ' +
+  'path="$dir/$(basename "$top")/$2"; git -C "$top" worktree add -q -b "$3" "$path" HEAD >&2 || exit 1; printf "%s\\n%s" "$orig" "$path"';
 export async function makeWorktree(folder, machine, task) {
   let dir = "~/.herdr/worktrees";
   try { dir = JSON.parse((await readTextFile(`${appHome()}/settings.json`)) ?? "{}")?.worktrees?.directory || dir; } catch { /* default */ }
@@ -1842,7 +1961,10 @@ export async function makeWorktree(folder, machine, task) {
   const branch = `cw/${words}-${Math.random().toString(16).slice(2, 6)}`;
   const r = await exec("sh", ["-c", ADD_WORKTREE, "sh", dir, branch.replace(/\//g, "-"), branch], { cwd: folder, timeout: 600000, ...(machine ? { on: machine } : {}) });
   if (r.code !== 0) throw new Error(`Could not make a worktree: ${(r.stderr || r.stdout || "").trim().split("\n").pop()}`);
-  return { path: r.stdout.trim(), branch };
+  const nl = r.stdout.indexOf("\n");
+  const orig = (nl >= 0 ? r.stdout.slice(0, nl) : "").trim() || null;
+  const path = (nl >= 0 ? r.stdout.slice(nl + 1) : r.stdout).trim();
+  return { path, branch, sourceBranch: orig };
 }
 // What the dialog shows about a folder: a git repo or not, its branch, uncommitted files.
 export async function gitState(folder, machine) {
@@ -1903,7 +2025,7 @@ async function launchRole({ spaceId, rawTab, machine, folder, role, agent, inTab
 }
 
 // Start a pair: two agents in a new tab of `space`, writer left, reviewer right.
-export async function start({ space, folder, sourceFolder = null, task, constraints = "", writer, reviewer, tester = null, pm = null, docs = null, committer = null, committerOn = false, max, auto, oneShot = false, lens = false, team = false, worktree = null, turnLimit = 30 }) {
+export async function start({ space, folder, sourceFolder = null, task, constraints = "", writer, reviewer, tester = null, pm = null, docs = null, max, auto, oneShot = false, lens = false, team = false, worktree = null, turnLimit = 30 }) {
   const machine = space.machine ?? null;
   const strip = (id) => (machine && id.startsWith(machine + "/") ? id.slice(machine.length + 1) : id);
   const raw = newTabId();
@@ -1922,21 +2044,19 @@ export async function start({ space, folder, sourceFolder = null, task, constrai
   const dT = team && docs ? await launch("docs", docs, false) : null;
   const role = (a, t) => (t ? { agent: a.key, name: a.name, t } : null);
   const roles = Object.fromEntries(Object.entries({ tester: role(tester, tt), pm: role(pm, pmT), docs: role(docs, dT) }).filter(([, v]) => v));
-  const committerSpec = committer ? { key: committer.key, name: committer.name, run: committer.run ?? null, command: committer.command ?? null } : null;
   update(tab, {
-    tab, space: space.id, machine, folder, sourceFolder, task, constraints,
+    tab, space: space.id, machine, folder, sourceFolder, sourceBranch: worktree?.sourceBranch ?? null, task, constraints,
     writer: { agent: writer.key, name: writer.name, t: w },
     reviewer: { agent: reviewer.key, name: reviewer.name, t: r },
     ...(team ? { stages: teamStageIds(tt), roles } : {}),
-    committerOn: Boolean(committerOn && committerSpec), committerSpec,
     round: 0, max, auto, oneShot, lens, kind: team ? "team" : "pair", worktree, turnLimit, verdict: null, phase: "starting", note: "Starting agents", started: Date.now(),
   });
   // Clear stale top-level round files from earlier pairs in the same folder so Reviews and
   // repeat detection start clean (leaves custom subdirs/files inside .coderwriter/ alone).
-  await sh(pair(tab), 'rm -rf "$1"/review-*.md "$1"/tests-*.txt "$1"/round-* "$1"/commit.md 2>/dev/null || true', [REVIEW_DIR]).catch(() => null);
+  await sh(pair(tab), 'rm -rf "$1"/review-*.md "$1"/tests-*.txt "$1"/round-* "$1"/handover.md "$1"/commit.md 2>/dev/null || true', [REVIEW_DIR]).catch(() => null);
   // Round 0: the files and HEAD before the writer touches them (no-op outside a git repo).
   const headInfo = await gitHeadInfo(pair(tab));
-  if (headInfo) update(tab, { baseHead: headInfo.head, baseBranch: headInfo.branch });
+  if (headInfo) update(tab, { baseHead: headInfo.head, baseBranch: headInfo.branch, ...(!worktree?.sourceBranch && headInfo.branch && headInfo.branch !== "HEAD" ? { sourceBranch: headInfo.branch } : {}) });
   await checkpoint(tab, 0);
   // The tab appears once the app adopts the labelled terminals.
   for (let i = 0; i < 40; i++) {
@@ -1985,8 +2105,8 @@ export function resumeNote() {
       all[tab] = { ...all[tab], pauseReason: null, note: "Re-attached after reload: waiting for turn to finish" };
       reattach.push(tab);
       changed = true;
-    } else if (["starting", "writing", "reviewing", "auditing", "fixing", "planning", "documenting", "reporting", "committing", "commit_wait"].includes(p.phase) || p.auto) {
-      all[tab] = { ...all[tab], auto: false, phase: "paused", pauseReason: "Herdr reloaded", note: "Paused (Herdr reloaded): press Review, Commit or Auto to go on" };
+    } else if (["starting", "writing", "reviewing", "auditing", "fixing", "planning", "documenting", "reporting", "handing_over"].includes(p.phase) || p.auto) {
+      all[tab] = { ...all[tab], auto: false, phase: "paused", pauseReason: "Herdr reloaded", note: "Paused (Herdr reloaded): press Review, Handover or Auto to go on" };
       changed = true;
     }
   }

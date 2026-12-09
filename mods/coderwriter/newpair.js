@@ -61,7 +61,7 @@ export class NewPair {
     cx.timer.after(50, () => this.input.focus());
     // Each role's own command line (used when its agent is "Command").
     this.cmds = {};
-    for (const role of ["writer", "reviewer", "tester", "pm", "docs", "committer"]) {
+    for (const role of ["writer", "reviewer", "tester", "pm", "docs"]) {
       const input = InputState.new({ placeholder: "Command line, e.g. claude --model sonnet" });
       input.set_value(P.prefs().commands[role] ?? "");
       input.on("change", (_e, cx) => { P.setPrefs({ commands: { ...P.prefs().commands, [role]: input.value() } }); cx.notify(); });
@@ -84,14 +84,13 @@ export class NewPair {
     const pr = P.prefs(), list = known(this.machine);
     return { pr, w: agentFor(pr.writer, list, "writer"), r: agentFor(pr.reviewer, list, "reviewer"),
       tt: pr.team ? agentFor(pr.tester, list, "tester") : null, pm: pr.team ? agentFor(pr.pm, list, "pm") : null,
-      dd: pr.team && pr.docsOn ? agentFor(pr.docs, list, "docs") : null,
-      cm: pr.committerOn ? agentFor(pr.committer, list, "committer") : null };
+      dd: pr.team && pr.docsOn ? agentFor(pr.docs, list, "docs") : null };
   }
 
   problem() {
-    const { w, r, tt, pm, dd, cm } = this.chosen();
+    const { w, r, tt, pm, dd } = this.chosen();
     for (const [role, a] of [[tt ? "coder" : "writer", w], ["reviewer", r], ...(tt ? [["tester", tt], ["PM", pm]] : []),
-      ...(dd ? [["docs writer", dd]] : []), ...(cm ? [["committer", cm]] : [])]) {
+      ...(dd ? [["docs writer", dd]] : [])]) {
       if (a.installed === false) return a.cmd ? `Type the ${role}'s command` : a.custom ? `The ${role} model runs through Codex, which is not installed` : `The ${role} agent (${a.name}) is not installed`;
     }
     return null;
@@ -144,13 +143,11 @@ export class NewPair {
   roleRow(t, role, team) {
     const head = { writer: ["pen", team ? "Coder" : "Writer"], reviewer: ["search", team ? "Reviewer: quality, then security" : "Reviewer"],
       tester: ["flask", "Tester: writes and runs the tests"], pm: ["list", "PM: you give it the task; it plans, you approve"],
-      docs: ["book", "Docs writer: updates README, changelog and docs at the end"],
-      committer: ["branch", "Git committer: asks branch & merge target, commits locally"] }[role];
-    const pr = P.prefs(), off = (role === "docs" && !pr.docsOn) || (role === "committer" && !pr.committerOn);
+      docs: ["book", "Docs writer: updates README, changelog and docs at the end"] }[role];
+    const pr = P.prefs(), off = role === "docs" && !pr.docsOn;
     return v_flex().gap(6)
       .child(h_flex().gap(6).items_center().child(svg(I(head[0])).size(12).text_color(t[ROLE_COLOR[role]])).child(this.label(t, head[1]))
-        .when(role === "docs", (el) => el.child(div().flex_1()).child(this.toggle(t, "docs-on", pr.docsOn, () => P.setPrefs({ docsOn: !pr.docsOn }))))
-        .when(role === "committer", (el) => el.child(div().flex_1()).child(this.toggle(t, "committer-on", pr.committerOn, () => P.setPrefs({ committerOn: !pr.committerOn })))))
+        .when(role === "docs", (el) => el.child(div().flex_1()).child(this.toggle(t, "docs-on", pr.docsOn, () => P.setPrefs({ docsOn: !pr.docsOn })))))
       .when(!off, (el) => el.child(this.agents(t, role)).child(this.tune(t, role)));
   }
 
@@ -239,8 +236,8 @@ export class NewPair {
     const t = theme();
     const { pr } = this.chosen();
     const problem = this.problem();
-    const keys = [...new Set([pr.writer, pr.reviewer, ...(pr.team ? [pr.tester, pr.pm, ...(pr.docsOn ? [pr.docs] : [])] : []), ...(pr.committerOn ? [pr.committer] : [])].map((k) => (P.isCustom(k) ? "codex" : k)))];
-    const danger = keys.some(isDangerous) || [["writer", pr.writer], ["reviewer", pr.reviewer], ...(pr.team ? [["tester", pr.tester], ["pm", pr.pm], ...(pr.docsOn ? [["docs", pr.docs]] : [])] : []), ...(pr.committerOn ? [["committer", pr.committer]] : [])]
+    const keys = [...new Set([pr.writer, pr.reviewer, ...(pr.team ? [pr.tester, pr.pm, ...(pr.docsOn ? [pr.docs] : [])] : [])].map((k) => (P.isCustom(k) ? "codex" : k)))];
+    const danger = keys.some(isDangerous) || [["writer", pr.writer], ["reviewer", pr.reviewer], ...(pr.team ? [["tester", pr.tester], ["pm", pr.pm], ...(pr.docsOn ? [["docs", pr.docs]] : [])] : [])]
       .some(([role, k]) => k === P.CMD && riskyCommand(pr.commands[role]));
     const setMax = (n) => {
       n = Math.max(1, Math.min(10, n));
@@ -255,8 +252,8 @@ export class NewPair {
             .child(svg(I("pen")).size(15).text_color(t[ROLE_COLOR.writer]))
             .child(div().text_size(14).font_semibold().child(team ? "New team" : "New pair")))
           .child(div().text_size(11.8).text_color(t.dim)
-            .child(team ? `A team: the PM plans the task with you; then for each subtask the coder writes, the tester tests, the reviewer checks quality and security, round after round. ${pr.committerOn ? "Once approved, the committer asks where to branch and merge locally." : "Nothing is committed."}`
-              : `A writer makes the change and leaves it uncommitted; a reviewer reviews the uncommitted diff, round after round.${pr.committerOn ? " Once approved, the committer asks where to branch and merge locally." : ""}`)))
+            .child(team ? "A team: the PM plans the task with you; then for each subtask the coder writes, the tester tests, the reviewer checks quality and security, round after round. Once approved, the PM reports and hands over to your target branch."
+              : "A writer makes the change and leaves it uncommitted; a reviewer reviews the uncommitted diff, round after round. Once approved, handover merges or applies it to your target branch.")))
         .child(v_flex().gap(6)
           .child(this.label(t, "Folder: where the agents work"))
           .child(h_flex().id("folder").h(30).px(10).gap(7).items_center().rounded(7).border_1().border_color(t.border).bg(t.background)
@@ -277,7 +274,7 @@ export class NewPair {
         .child(v_flex().gap(6)
           .child(this.label(t, "Constraints / do not touch (optional)"))
           .child(Input.new(this.constraints).h(28).px(9).rounded(7).border_1().border_color(t.border).bg(t.background).text_size(12).text_color(t.foreground)))
-        .children((team ? ["pm", "writer", "tester", "reviewer", "docs", "committer"] : ["writer", "reviewer", "committer"]).map((role) => this.roleRow(t, role, team)))
+        .children((team ? ["pm", "writer", "tester", "reviewer", "docs"] : ["writer", "reviewer"]).map((role) => this.roleRow(t, role, team)))
         .child(h_flex().gap(14).items_center().text_size(11.8)
           .child(this.link(t, "np-launch", "terminal", "Launch flags…",
             () => openOverlay({ mod: "coderwriter", kind: "popup", width: 480, height: 560, props: { role: "launch" } })))
