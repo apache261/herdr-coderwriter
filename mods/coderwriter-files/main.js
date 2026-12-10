@@ -15,6 +15,15 @@ const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
 const ICON = (name) => `mods/coderwriter-files/${name}.svg`;
+const isLocalWin = () => window()?.platform === "windows" && !settings()?.wsl;
+const isWin = (on, path) => (path && (/^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\"))) || (!on && isLocalWin());
+const join = (a, b) => (!a ? b : /[\\/]$/.test(a) ? a + b : `${a}/${b}`);
+const norm = (s) => {
+  let p = (s ?? "").replace(/\\/g, "/");
+  if (p.length > 1 && !/^[A-Za-z]:\/$/.test(p)) p = p.replace(/\/+$/, "");
+  return p.replace(/^([A-Za-z]):/, (_, d) => d.toLowerCase() + ":");
+};
+const psQuote = (s) => "'" + String(s ?? "").replace(/['‘’‚‛]/g, "$&$&") + "'";
 
 // Git states, most urgent first: a folder takes the most urgent state inside it.
 // Clean committed files keep the normal color; ignored ones (and everything in an
@@ -41,11 +50,13 @@ function stateOf(xy) {
 
 // A name for a new or renamed entry: no empty parts, ".", ".." or NUL; "/" only where
 // nested folders are allowed (New folder makes a/b/c at once).
-function badName(name, nested) {
+function badName(name, nested, win = false) {
   if (!name) return "Enter a name";
   if (name.includes("\0")) return "Names can't contain NUL";
-  if (!nested && name.includes("/")) return "Names can't contain /";
-  if (name.split("/").some((part) => part === "" || part === "." || part === "..")) return "Not a valid name";
+  if (!nested && (name.includes("/") || (win && name.includes("\\")))) return win ? "Names can't contain / or \\" : "Names can't contain /";
+  const parts = (win ? name.replace(/\\/g, "/") : name).split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) return "Not a valid name";
+  if (win && parts.some((part) => /[<>:"|?*]/.test(part))) return 'Names can\'t contain < > : " | ? *';
   return null;
 }
 
@@ -55,6 +66,22 @@ const SCRIPTS = {
   touch: 'cd -- "$1" || exit 2; if [ -e "$2" ] || [ -L "$2" ]; then echo "$2 already exists" >&2; exit 3; fi; set -C; : > "$2"',
   rename: 'cd -- "$1" || exit 2; if [ -e "$3" ] || [ -L "$3" ]; then echo "$3 already exists" >&2; exit 3; fi; mv -- "$2" "$3"',
 };
+const WIN_SCRIPTS = {
+  mkdir: 'param($dir,$name) $target=[IO.Path]::Combine($dir,$name); if(Test-Path -LiteralPath $target){[Console]::Error.WriteLine("$name already exists"); exit 3}; [IO.Directory]::CreateDirectory($target)|Out-Null',
+  touch: 'param($dir,$name) $target=[IO.Path]::Combine($dir,$name); if(Test-Path -LiteralPath $target){[Console]::Error.WriteLine("$name already exists"); exit 3}; $fs=[IO.File]::Open($target,[IO.FileMode]::CreateNew); $fs.Close()',
+  rename: 'param($dir,$from,$to) $src=[IO.Path]::Combine($dir,$from); $dst=[IO.Path]::Combine($dir,$to); if((Test-Path -LiteralPath $dst) -and -not ($from -ieq $to)){[Console]::Error.WriteLine("$to already exists"); exit 3}; Move-Item -LiteralPath $src -Destination $dst',
+};
+
+async function runFileOp(mode, args, on, root) {
+  const runPs = () => exec("powershell", ["-NoProfile", "-Command",
+    `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { ${WIN_SCRIPTS[mode]} } ${args.map(psQuote).join(" ")}`], { on });
+  if (isWin(on, root)) return runPs();
+  try { return await exec("sh", ["-c", SCRIPTS[mode], "files", ...args], { on }); }
+  catch (e) {
+    if (on && String(e).includes("cannot start sh: program not found")) return runPs();
+    throw e;
+  }
+}
 
 async function directory(path, on) {
   const windowsDirectory = async () => {
@@ -67,7 +94,7 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows") return windowsDirectory();
+  if (!on && isLocalWin()) return windowsDirectory();
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try { r = await exec("sh", ["-c", script, "files", path], { on }); }
@@ -105,7 +132,7 @@ export default class Files extends View {
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
-    const entries = await directory(path ? `${root}/${path}` : root, on);
+    const entries = await directory(path ? join(root, path) : root, on);
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
@@ -135,7 +162,7 @@ export default class Files extends View {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         const marks = {}, folderMarks = {};
         if (top?.code === 0) {
-          const base = top.stdout.trim();
+          const base = norm(top.stdout.trim());
           // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
           const git = (args) => exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], { cwd, on }).catch(() => null);
           // `matching` lists an ignored folder once (node_modules/), not every file in it.
@@ -190,7 +217,7 @@ export default class Files extends View {
     const context = this.context, root = this.root, on = this.on;
     cx.spawn(async cx => {
       try {
-        const text = await readTextFile(`${root}/${path}`, { on });
+        const text = await readTextFile(join(root, path), { on });
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "This file is no longer available"; return; }
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
@@ -207,7 +234,6 @@ export default class Files extends View {
   // ---- create and rename -----------------------------------------------------------
   startEdit(mode, parent, name, cx) {
     if (!this.root) return;
-    if (!this.on && window()?.platform === "windows") { this.error = "Creating and renaming need a Unix shell (sh)"; cx.notify(); return; }
     const input = InputState.new({ value: mode === "rename" ? name : "", placeholder: mode === "mkdir" ? "Folder name (a/b for nested)" : "File name" });
     if (mode === "rename") {
       const dot = name.lastIndexOf(".");
@@ -228,22 +254,25 @@ export default class Files extends View {
 
   commitEdit(edit, cx) {
     if (edit.busy || this.edit !== edit) return;
-    const name = edit.input.value().trim().replace(/\/+$/, "");
+    const win = isWin(this.on, this.root);
+    const raw = edit.input.value().trim();
+    const name = (win ? raw.replace(/[\\/]+$/, "") : raw.replace(/\/+$/, ""));
     if (edit.mode === "rename" && name === edit.name) { this.cancelEdit(cx); return; }
-    const problem = badName(name, edit.mode === "mkdir");
+    const problem = badName(name, edit.mode === "mkdir", win);
     if (problem) { edit.error = problem; cx.notify(); return; }
     edit.busy = true;
-    const context = this.context, dir = edit.parent ? `${this.root}/${edit.parent}` : this.root;
-    const args = edit.mode === "rename" ? [dir, edit.name, name] : [dir, name];
+    const context = this.context, dir = edit.parent ? join(this.root, edit.parent) : this.root;
+    const cleanName = win && edit.mode === "mkdir" ? name.replace(/\\/g, "/") : name;
+    const args = edit.mode === "rename" ? [dir, edit.name, cleanName] : [dir, cleanName];
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("sh", ["-c", SCRIPTS[edit.mode], "files", ...args], { on: this.on });
-        if (r.code !== 0) throw new Error((r.stderr || "That didn't work").trim().split("\n").pop().replace(/^((mv|mkdir|sh): |files: \d+: )/, ""));
+        const r = await runFileOp(edit.mode, args, this.on, this.root);
+        if (r.code !== 0) throw new Error((r.stderr || "That didn't work").trim().split(/\r?\n/).pop().replace(/^((mv|mkdir|sh): |files: \d+: )/, ""));
         if (!this.current(context)) return;
-        const join = (n) => (edit.parent ? `${edit.parent}/${n}` : n);
+        const rel = (n) => (edit.parent ? `${edit.parent}/${n}` : n);
         if (edit.parent) this.folders.add(edit.parent);
         if (edit.mode === "rename") {
-          const from = join(edit.name), to = join(name), move = (p) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : p);
+          const from = rel(edit.name), to = rel(cleanName), move = (p) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : p);
           this.folders = new Set([...this.folders].map(move));
           for (const p of [...this.entries.keys()]) if (p === from || p.startsWith(from + "/")) this.entries.delete(p);
           if (this.file && move(this.file) !== this.file) this.file = move(this.file);
@@ -289,7 +318,7 @@ export default class Files extends View {
   // The git state shown for a row: an ignored folder dims everything in it.
   stateFor(path, dir, ignored) {
     if (ignored) return "ignored";
-    const abs = `${this.root}/${path}`, own = this.marks[abs];
+    const abs = `${norm(this.root)}/${path}`, own = this.marks[abs];
     if (!dir) return own ?? null;
     const inside = this.folderMarks[abs];
     return own === "ignored" ? own : (STATES[inside]?.rank ?? -1) > (STATES[own]?.rank ?? -1) ? inside : own ?? null;

@@ -263,7 +263,7 @@ export class NewPair {
               if (picked) { this.folder = picked; this.loadGit(cx); cx.notify(); }
             }))
             .child(svg(I("folder")).size(13).text_color(t.dim))
-            .child(div().flex_none().font_medium().text_color(t.foreground).child(this.folder.replace(/\/+$/, "").split("/").pop() || "/"))
+            .child(div().flex_none().font_medium().text_color(t.foreground).child(this.folder.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || this.folder))
             .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(tilde(this.folder)))
             .child(div().flex_none().text_size(11.5).text_color(t.dim).child("Change…"))))
         .child(this.safety(t))

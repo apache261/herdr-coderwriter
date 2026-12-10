@@ -28,15 +28,29 @@ const host = (url) => { try { return String(url).replace(/^https?:\/\//, "").spl
 
 export function modelLabel(m) { return m?.name || m?.model || "Custom model"; }
 
-// Save a pasted key: a 700 folder, a 600 file, outside Herdr's folder (never shared or committed).
+// Save a pasted key: user-only permissions, outside Herdr's folder (never shared or committed).
 async function saveKey(m, key) {
   const dir = P.keyDir(), file = P.keyFile(m);
+  if (P.isLocalWindows()) {
+    const mk = await P.ps('param($d) [IO.Directory]::CreateDirectory($d) | Out-Null', [dir], { timeout: 10000 });
+    if (mk.code !== 0) throw new Error((mk.stderr || "could not create the key folder").trim());
+    const before = await readTextFile(file);
+    await writeTextFile(file, key.trim() + "\n", before);
+    await P.ps('param($d,$f) if($env:USERNAME){ & icacls $d /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)(F)" *>$null; & icacls $f /inheritance:r /grant:r "$($env:USERNAME):(R,W)" *>$null }', [dir, file], { timeout: 10000 }).catch(() => null);
+    return;
+  }
   const r = await exec("sh", ["-c", 'umask 077; mkdir -p "$1" && chmod 700 "$1" && : > "$2" && chmod 600 "$2"', "sh", dir, file]);
   if (r.code !== 0) throw new Error((r.stderr || "could not create the key file").trim());
   await writeTextFile(file, key.trim() + "\n", "");
   await exec("chmod", ["600", file]);
 }
-export async function removeKey(m) { await exec("rm", ["-f", P.keyFile(m)]).catch(() => null); }
+export async function removeKey(m) {
+  if (P.isLocalWindows()) {
+    await P.ps('param($f) Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue', [P.keyFile(m)], { timeout: 10000 }).catch(() => null);
+    return;
+  }
+  await exec("rm", ["-f", P.keyFile(m)]).catch(() => null);
+}
 
 export class Models {
   init(_props, cx) {
@@ -106,8 +120,8 @@ export class Models {
         if (!d.id) d.id = newId();
         await this.keyReady();
         const code = await readTextFile(`${appHome()}/mods/coderwriter/probe.py`);
-        const r = await exec("python3", ["-c", code, d.base_url.trim(), d.model.trim(), d.key, P.keyEnvName(d), P.keyFile(d)], { timeout: 90000 });
-        this.test = r.code === 0 ? JSON.parse(r.stdout) : { error: (r.stderr || "the test failed").trim().split("\n").pop() };
+        const r = await P.execPython(["-c", code, d.base_url.trim(), d.model.trim(), d.key, P.keyEnvName(d), P.keyFile(d)], { timeout: 90000 });
+        this.test = r.code === 0 ? JSON.parse(r.stdout) : { error: (r.stderr || "the test failed").trim().split(/\r?\n/).pop() };
       } catch (e) {
         this.test = { error: String(e.message ?? e) };
       }

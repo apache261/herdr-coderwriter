@@ -2,26 +2,23 @@
 // test gate), the last run's result and its output.
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { theme, props, exec, readTextFile, home } from "herdr";
+import { theme, props, readTextFile, home } from "herdr";
 import * as P from "./pair.js";
 
 const I = (name) => `mods/coderwriter/icons/${name}.svg`;
-const tilde = (path) => {
-  const h = home();
-  return !path ? "" : path === h ? "~" : path.startsWith(h + "/") ? "~" + path.slice(h.length) : path;
-};
-const join = (folder, rel) => (folder.endsWith("/") ? folder + rel : `${folder}/${rel}`);
+const tilde = (path) => P.tildePath(path, home());
+const join = P.joinPath;
 
 // What a folder's files suggest, first match per kind.
-const GUESSES = [
+const guessesFor = (win) => [
   ["package.json", "npm test"],
   ["pyproject.toml", "pytest -q"],
   ["pytest.ini", "pytest -q"],
   ["setup.py", "pytest -q"],
   ["Cargo.toml", "cargo test"],
   ["go.mod", "go test ./..."],
-  ["build.gradle.kts", "./gradlew test"],
-  ["build.gradle", "./gradlew test"],
+  ["build.gradle.kts", win ? "gradlew.bat test" : "./gradlew test"],
+  ["build.gradle", win ? "gradlew.bat test" : "./gradlew test"],
   ["pom.xml", "mvn -q test"],
   ["Makefile", "make test"],
 ];
@@ -38,9 +35,8 @@ export class Tests {
     this.input.on("change", (_e, cx) => { const p = this.pair(); if (p) P.setTestCommand(p.folder, this.input.value(), p.sourceFolder); cx.notify(); });
     if (p) cx.spawn(async (cx) => {
       try {
-        const r = await exec("ls", ["-1"], { cwd: p.folder, timeout: 5000, ...(p.machine ? { on: p.machine } : {}) });
-        const files = new Set((r.stdout ?? "").split("\n").map((l) => l.trim()));
-        this.guesses = [...new Set(GUESSES.filter(([f]) => files.has(f)).map(([, c]) => c))];
+        const files = new Set(await P.listDir(p.folder, p.machine ?? null));
+        this.guesses = [...new Set(guessesFor(P.isWin(p.machine ?? null, p.folder)).filter(([f]) => files.has(f)).map(([, c]) => c))];
       } catch { /* no suggestions */ }
       cx.notify();
     });
@@ -60,7 +56,7 @@ export class Tests {
     cx.spawn(async (cx) => {
       let text = null;
       try { text = await readTextFile(join(p.folder, t.file), p.machine ? { on: p.machine } : {}); } catch { text = null; }
-      const lines = (text ?? "").replace(/\s+$/, "").split("\n");
+      const lines = (text ?? "").replace(/\s+$/, "").split(/\r?\n/);
       this.output = text == null ? null : (lines.length > 60 ? ["…", ...lines.slice(-60)] : lines).join("\n");
       cx.notify();
     });

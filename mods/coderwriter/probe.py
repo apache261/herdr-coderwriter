@@ -6,6 +6,9 @@
 #   POST <base>/chat/completions, only when /responses fails: tells "Chat Completions only"
 import json, os, subprocess, sys, urllib.error, urllib.request
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 base, model, mode, env_name, key_file = (sys.argv[1:6] + [""] * 5)[:5]
 base = base.rstrip("/")
 out = {"models": None, "model_count": None, "responses": None, "chat": None, "key": None, "error": None}
@@ -20,10 +23,10 @@ if mode == "file":
         out["key"] = "no saved key"
 elif mode == "env" and env_name:
     key = os.environ.get(env_name)
-    if not key and os.environ.get("SHELL"):
+    if not key and sys.platform != "win32" and os.environ.get("SHELL"):
         try:
             r = subprocess.run([os.environ["SHELL"], "-ic", 'printf %s "$%s"' % env_name], capture_output=True,
-                               text=True, timeout=10, stdin=subprocess.DEVNULL)
+                               text=True, timeout=10, stdin=subprocess.DEVNULL, start_new_session=True)
             key = r.stdout.strip() or None
         except Exception:
             key = None

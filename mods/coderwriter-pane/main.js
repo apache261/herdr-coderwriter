@@ -40,8 +40,14 @@ function icon(p, size, color) {
 
 function folder(cwd) {
   if (!cwd) return "";
-  const h = home();
-  return cwd === h ? "~" : cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
+  const norm = (s) => {
+    let p = (s ?? "").replace(/\\/g, "/");
+    if (p.length > 1 && !/^[A-Za-z]:\/$/.test(p)) p = p.replace(/\/+$/, "");
+    return p.replace(/^([A-Za-z]):/, (_, d) => d.toLowerCase() + ":");
+  };
+  const p = norm(cwd), h = norm(home());
+  if (!h) return cwd;
+  return p === h ? "~" : p.startsWith(h + "/") ? "~" + cwd.replace(/\\/g, "/").slice(h.length) : cwd;
 }
 
 export default class Pane extends View {

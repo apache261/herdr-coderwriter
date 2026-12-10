@@ -11,8 +11,8 @@ import * as P from "./pair.js";
 import { I, ROLE_COLOR, tilde } from "./agents.js";
 
 export const HANDOVER_REQ = "coderwriter.handoverRequest";
-const join = (folder, rel) => (folder.endsWith("/") ? folder + rel : `${folder}/${rel}`);
-const norm = (s) => (s ?? "").replace(/\/+$/, "");
+const join = P.joinPath;
+const norm = P.normPath;
 
 export class Handover {
   init(_props, cx) {

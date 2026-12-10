@@ -8,7 +8,7 @@ import * as P from "./pair.js";
 import { I, ROLE_COLOR } from "./agents.js";
 
 export const PLAN_REQ = "coderwriter.planRequest";
-const join = (folder, rel) => (folder.endsWith("/") ? folder + rel : `${folder}/${rel}`);
+const join = P.joinPath;
 
 export class Plan {
   init(_props, cx) {

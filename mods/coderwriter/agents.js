@@ -9,11 +9,7 @@ export const I = (name) => `mods/coderwriter/icons/${name}.svg`;
 const KNOWN = "coderwriter.agents";
 export const ROLE_COLOR = { writer: "ansi4", reviewer: "ansi5", tester: "ansi3", pm: "ansi6", docs: "ansi2" };
 
-export function tilde(path) {
-  if (!path) return "";
-  const h = home();
-  return path === h ? "~" : path.startsWith(h + "/") ? "~" + path.slice(h.length) : path;
-}
+export function tilde(path) { return P.tildePath(path, home()); }
 
 export function agentIcon(a, size, color) {
   if (!a?.icon) return div().size(size);

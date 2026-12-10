@@ -25,6 +25,7 @@ export { ROLE_COLOR };
 class Bar {
   init(_props, cx) {
     this.starting = false;
+    P.setSleep((ms) => cx.sleep(ms));
     P.resumeNote();
     const machine = spaces().find((s) => s.active)?.machine ?? null;
     cx.spawn(async (cx) => { try { await refreshKnown(machine); } catch { /* shown on Start */ } cx.notify(); });
@@ -83,8 +84,7 @@ class Bar {
         // Match an existing space for the chosen folder when not creating a worktree,
         // so pairs for another repo don't land in the wrong space.
         const active = this.space();
-        const norm = (s) => (s ?? "").replace(/\/+$/, "");
-        let space = (!req.worktree && spaces().find((s) => (s.machine ?? null) === (active?.machine ?? null) && norm(s.folder) === norm(folder)))
+        let space = (!req.worktree && spaces().find((s) => (s.machine ?? null) === (active?.machine ?? null) && P.normPath(s.folder) === P.normPath(folder)))
           ?? active ?? await P.openSpace(folder);
         let list = known(space.machine);
         try { list = await refreshKnown(space.machine); } catch { /* use the cached list */ }

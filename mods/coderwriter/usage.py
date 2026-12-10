@@ -8,13 +8,21 @@
 #   Gemini CLI:  ~/.gemini/tmp/*/chats/session-*.json(l), per-message token counts.
 #   Antigravity: ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl,
 #                PLANNER_RESPONSE token counts + workspace mapping from conversation_summaries.db.
-import hashlib, json, os, sqlite3, sys, time, urllib.parse
+import hashlib, json, os, pathlib, queue, sqlite3, sys, threading, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 folder = sys.argv[1] if len(sys.argv) > 1 else ""
 since_ms = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 0
 live = len(sys.argv) > 3 and sys.argv[3] == "live"
 home = os.path.expanduser("~")
+
+def norm_dir(p):
+    return os.path.normcase(os.path.normpath(p)) if p else ""
+
+folder_norm = norm_dir(folder)
 
 now = time.time()
 lt = time.localtime(now)
@@ -92,7 +100,7 @@ for path in files(os.path.join(home, ".claude", "projects")):
 for key, (ts, c, sid, cwd, model, side) in seen.items():
     if ts >= DAY:
         add(result["today"]["claude"], c)
-    if cwd == folder and ts >= SINCE and sid:
+    if folder_norm and norm_dir(cwd) == folder_norm and ts >= SINCE and sid:
         s = claude_sessions.setdefault(sid, {"agent": "claude", "id": sid, "model": None, "tokens": zero(),
                                              "first": ts, "last": ts, "context": 0, "turns": 0})
         add(s["tokens"], c)
@@ -172,7 +180,7 @@ for path in files(os.path.join(home, ".codex", "sessions")):
             add(result["today"]["codex"], minus(last, base_day))
         else:
             add(result["today_providers"].setdefault(provider, zero()), minus(last, base_day))
-    if meta.get("cwd") == folder and last_ts >= SINCE:
+    if folder_norm and norm_dir(meta.get("cwd")) == folder_norm and last_ts >= SINCE:
         used = minus(last, base_since)
         if used["total"] > 0:
             codex_sessions.append({"agent": "codex", "provider": provider, "id": meta.get("id"), "model": model, "tokens": used,
@@ -181,13 +189,22 @@ for path in files(os.path.join(home, ".codex", "sessions")):
 
 # ---- Gemini CLI ------------------------------------------------------------
 folder_norms = set()
+folder_raw = set()
 if folder:
-    folder_norms.add(os.path.normpath(folder))
+    folder_raw.add(folder)
+    np = os.path.normpath(folder)
+    folder_raw.add(np)
+    folder_norms.add(norm_dir(np))
     try:
-        folder_norms.add(os.path.realpath(folder))
+        rp = os.path.realpath(folder)
+        folder_raw.add(rp)
+        folder_norms.add(norm_dir(rp))
     except OSError:
         pass
-folder_hashes = {hashlib.sha256(p.encode("utf-8")).hexdigest() for p in ({folder} | folder_norms) if p}
+    for p in list(folder_raw):
+        folder_raw.add(p.replace("\\", "/"))
+        folder_raw.add(p.replace("/", "\\"))
+folder_hashes = {hashlib.sha256(p.encode("utf-8")).hexdigest() for p in folder_raw if p}
 
 gemini_sessions = {}
 gemini_tmp = os.path.join(home, ".gemini", "tmp")
@@ -207,7 +224,7 @@ if os.path.isdir(gemini_tmp):
             if os.path.isfile(root_file):
                 try:
                     with open(root_file, "r", encoding="utf-8", errors="replace") as rf:
-                        pr = os.path.normpath(rf.read().strip())
+                        pr = norm_dir(rf.read().strip())
                     proj_match = pr in folder_norms
                 except OSError:
                     pass
@@ -292,16 +309,16 @@ agy_workspaces = {}
 agy_db = os.path.join(agy_root, "conversation_summaries.db")
 if os.path.isfile(agy_db):
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(agy_db), uri=True, timeout=2)
+        con = sqlite3.connect(pathlib.Path(agy_db).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
         try:
             for cid, uris_json in con.execute("SELECT conversation_id, workspace_uris FROM conversation_summaries"):
                 paths = []
                 try:
                     for u in json.loads(uris_json or "[]"):
                         if isinstance(u, str):
-                            p = urllib.parse.unquote(urllib.parse.urlsplit(u).path) if u.startswith("file://") else u
+                            p = urllib.request.url2pathname(urllib.parse.urlsplit(u).path) if u.startswith("file://") else u
                             if p:
-                                paths.append(os.path.normpath(p))
+                                paths.append(norm_dir(p))
                 except ValueError:
                     pass
                 if paths:
@@ -389,12 +406,22 @@ if limits:
 # Live limits, as Codex's /status shows them: ask its app-server (JSON-RPC on stdio)
 # for account/rateLimits/read. Only when asked ("live"), since it starts codex.
 def codex_live():
-    import select, shutil, subprocess
+    import shutil, subprocess
     exe = shutil.which("codex")
     if not exe:
         return None
     p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, text=True)
+                         stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    q = queue.Queue()
+    def reader():
+        try:
+            for line in p.stdout:
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            q.put(None)
+    threading.Thread(target=reader, daemon=True).start()
     try:
         def send(o):
             p.stdin.write(json.dumps(o) + "\n")
@@ -405,11 +432,11 @@ def codex_live():
         send({"jsonrpc": "2.0", "id": 1, "method": "account/rateLimits/read", "params": None})
         end = time.time() + 12
         while time.time() < end:
-            ready, _, _ = select.select([p.stdout], [], [], 0.5)
-            if not ready:
+            try:
+                line = q.get(timeout=min(0.5, max(0.05, end - time.time())))
+            except queue.Empty:
                 continue
-            line = p.stdout.readline()
-            if not line:
+            if line is None:
                 return None
             try:
                 m = json.loads(line)

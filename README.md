@@ -197,8 +197,9 @@ You ─task─▶ PM ─(asks you if unclear)─▶ plan ─▶ you approve
 
 ## Install
 
-Needs Herdr with Claude Code and/or Codex (or another agent Herdr knows) installed, and
-`python3` for the Usage panel. Optional: [Ponytail](https://github.com/DietrichGebert/ponytail)
+Needs Herdr on Linux, macOS, or Windows (native or WSL) with Claude Code and/or Codex (or
+another agent Herdr knows) installed, and Python 3 (`python3`, or `py -3` / `python` on Windows)
+for the Usage panel and custom models. Optional: [Ponytail](https://github.com/DietrichGebert/ponytail)
 for the quality review and code audit, and Cloudflare's
 [security-audit skill](https://github.com/cloudflare/security-audit-skill) for the security
 audit.
@@ -251,17 +252,20 @@ Everything goes in `.coderwriter/` in the pair's folder, which is added to the r
 ## What it runs and reads
 
 - Starts the agents and sends them messages with Herdr's `hc` (`hc run`, `hc send`, `hc wait`),
-  and places a team's panes with Herdr's `terminal.keep` and `pane.swap`. Each agent starts
-  through `sh`, which first asks your shell for its `PATH` (`$SHELL -lic`, plus `-ic` for bash;
-  `-ic` for csh/tcsh; detached from the terminal with `setsid`, killed after 5 seconds each) and
-  puts those entries ahead of Herdr's, so tools your shell profile or rc sets up (nvm's `node`,
-  for plugin hooks) are found.
+  and places a team's panes with Herdr's `terminal.keep` and `pane.swap`. On Linux and macOS, each
+  agent starts through `sh`, which first asks your shell for its `PATH` (`$SHELL -lic`, plus `-ic`
+  for bash; `-ic` for csh/tcsh; detached from the terminal in a new session via `setsid` on Linux
+  or `POSIX::setsid` via `perl`/`python3` on macOS so the interactive shell never steals the
+  terminal's foreground process group, killed after 5 seconds each) and puts those entries ahead of
+  Herdr's, so tools your shell profile or rc sets up (nvm's `node`, for plugin hooks) are found. On
+  native Windows, agents start directly with Windows' inherited environment.
 - Own git worktree: `git worktree add -b cw/<task>-<id> <path> HEAD` in the folder's repo
   (reading `worktrees.directory` from Herdr's `settings.json`), then `space.new` there. The
   dialog runs `git rev-parse` and `git status --porcelain` in the folder to say what will happen.
-- Runs `sh` in the pair folder to list `.coderwriter/`, to add `.coderwriter/` to
-  `.git/info/exclude`, and to write a team round's combined `review-<n>.md`.
-- The Usage panel runs `python3` to read `~/.claude/projects/**/*.jsonl`,
+- Runs `sh` on Linux/macOS (PowerShell on native Windows) in the pair folder to list
+  `.coderwriter/`, add `.coderwriter/` to `.git/info/exclude`, and write a team round's combined
+  `review-<n>.md`.
+- The Usage panel runs Python 3 (`python3` on Linux/macOS, `py -3`/`python` on Windows) to read `~/.claude/projects/**/*.jsonl`,
   `~/.codex/sessions/**/*.jsonl`, `~/.gemini/tmp/*/chats/session-*.json(l)` and
   `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` (read only,
   files changed today or since the pair started),
@@ -270,26 +274,27 @@ Everything goes in `.coderwriter/` in the pair's folder, which is added to the r
   `~/.claude/.credentials.json` (macOS: the keychain), read only and never refreshed or sent
   anywhere else; and `codex app-server`, which contacts OpenAI as Codex's `/status` does.
   Each is skipped when that agent isn't installed or isn't signed in with a plan.
-- Test gate: runs your test command with `sh -c` in the pair folder before each review (10
-  minute limit), output to `.coderwriter/tests-<round>.txt`.
+- Test gate: runs your test command with `sh -c` on Linux/macOS (`cmd /d /c` on native Windows) in
+  the pair folder before each review (10 minute limit), output to `.coderwriter/tests-<round>.txt`.
 - Round snapshots: commits made with `git commit-tree` from a temporary index (your staging is
   untouched), kept only under `refs/coderwriter/<pair>/`, never on a branch, and deleted when
   the pair's tab closes. Restoring rewrites the working tree from one (after saving the current
   files as `before-restore`, for Undo); outside a git repo there are no snapshots.
-- Ponytail and Cloudflare skills: runs `sh` to look for each skill's `SKILL.md` in the pair
-  folder's `.claude/skills`, `.agents/skills`, `.agent/skills`, `.codex/skills`,
-  `.gemini/skills`, the same under your home folder (`~/.gemini/config/skills` too), and
-  Claude Code's and Codex's plugin caches; the reviewer is told that file's path.
-- The Files panel runs `sh` (`mkdir -p`, `mv`, creating an empty file) only when you create or
-  rename something, in the folder you're browsing.
+- Ponytail and Cloudflare skills: runs `sh` (PowerShell on native Windows) to look for each skill's
+  `SKILL.md` in the pair folder's `.claude/skills`, `.agents/skills`, `.agent/skills`,
+  `.codex/skills`, `.gemini/skills`, the same under your home folder (`~/.gemini/config/skills`
+  too), and Claude Code's and Codex's plugin caches; the reviewer is told that file's path.
+- The Files panel runs `sh` (PowerShell on native Windows) only when you create or rename
+  something, in the folder you're browsing.
 - Writes `~/.config/herdr-app/programs.json` only if you check "Also use these flags for the
   tab bar's + menu", and `~/.gemini/config/agents/coderwriter-pm/agent.md` when starting a
   team with Antigravity (`agy`) as PM.
 - Custom models: **Test** sends `GET <base>/models` and one tiny `POST <base>/responses`
   (and `/chat/completions` if that fails) to the endpoint you enter. A pasted API key is
-  saved only in `~/.config/coderwriter/keys/<id>.key` (folder 700, file 600), never in Herdr's
-  shared state, the layout or a command line; an environment-variable key is read from
-  Herdr's environment or, if missing there, from your interactive shell. Each custom-model agent
-  runs `python3` as a relay on `127.0.0.1` (a free port) that lives as long as the agent.
+  saved only in `~/.config/coderwriter/keys/<id>.key` (user-only permissions: 700/600 on Unix,
+  `icacls` on Windows), never in Herdr's shared state, the layout or a command line; an
+  environment-variable key is read from Herdr's environment or, if missing there on Unix, from your
+  interactive shell (detached from the terminal). Each custom-model agent runs Python 3 as a relay
+  on `127.0.0.1` (a free port) that lives as long as the agent.
 
 See [RECIPE.md](RECIPE.md) for the full description, the build notes and what "done" looks like.

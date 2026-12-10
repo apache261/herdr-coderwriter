@@ -3,7 +3,75 @@
 // shared("coderwriter.pairs") keyed by the pair's tab id, so the bar and the pane
 // headers (and a reload) see the same thing.
 import { RELAY_PY } from "./relay.js";
-import { exec, shared, setShared, terminals, spaces, panes, run, notify, readTextFile, home, appHome, openOverlay } from "herdr";
+import { exec, shared, setShared, terminals, spaces, panes, run, notify, readTextFile, writeTextFile, home, appHome, openOverlay, window, settings } from "herdr";
+
+// ---- platform, path & process helpers -------------------------------------------
+export const isLocalWindows = () => window?.()?.platform === "windows" && !settings?.()?.wsl;
+export function isWin(machine = null, folder = null) {
+  if (folder && (/^[A-Za-z]:[\\/]/.test(folder) || folder.startsWith("\\\\"))) return true;
+  if (machine) return false;
+  return isLocalWindows();
+}
+export function joinPath(folder, rel) {
+  if (!folder) return rel;
+  return /[\\/]$/.test(folder) ? folder + rel : `${folder}/${rel}`;
+}
+export function normPath(s) {
+  let p = (s ?? "").replace(/\\/g, "/");
+  if (p.length > 1 && !/^[A-Za-z]:\/$/.test(p)) p = p.replace(/\/+$/, "");
+  return p.replace(/^([A-Za-z]):/, (_, d) => d.toLowerCase() + ":");
+}
+export function tildePath(path, userHome = home()) {
+  if (!path) return "";
+  const p = normPath(path), h = normPath(userHome);
+  if (!h) return path;
+  if (p === h) return "~";
+  if (p.startsWith(h + "/")) return "~" + path.replace(/\\/g, "/").slice(h.length);
+  return path;
+}
+const linesOf = (s) => (s ?? "").split(/\r?\n/);
+// PowerShell treats curly single quotes as quotes too, so double all of them.
+export const psQuote = (s) => "'" + String(s ?? "").replace(/['‘’‚‛]/g, "$&$&") + "'";
+export function ps(script, args = [], opts = {}) {
+  const tail = args.length ? " " + args.map(psQuote).join(" ") : "";
+  const cmd = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { ${script} }${tail}`;
+  return exec("powershell", ["-NoProfile", "-Command", cmd], opts);
+}
+const pythonCache = {};
+export async function execPython(args, opts = {}) {
+  const key = opts.on ?? "";
+  let cmd = pythonCache[key];
+  if (!cmd) {
+    const candidates = isWin(opts.on ?? null) ? [["py", "-3"], ["python"], ["python3"]] : [["python3"]];
+    for (const c of candidates) {
+      try {
+        const r = await exec(c[0], [...c.slice(1), "-c", "import sys; print(sys.version_info[0])"], { timeout: 5000, ...(opts.on ? { on: opts.on } : {}) });
+        if (r.code === 0 && r.stdout.trim() === "3") { cmd = c; break; }
+      } catch { /* try next */ }
+    }
+    if (!cmd && opts.on) {
+      // Remote Windows fallback when python3 is absent on that machine.
+      for (const c of [["py", "-3"], ["python"]]) {
+        try {
+          const r = await exec(c[0], [...c.slice(1), "-c", "import sys; print(sys.version_info[0])"], { timeout: 5000, on: opts.on });
+          if (r.code === 0 && r.stdout.trim() === "3") { cmd = c; break; }
+        } catch { /* try next */ }
+      }
+    }
+    cmd = cmd ?? (isWin(opts.on ?? null) ? ["python"] : ["python3"]);
+    pythonCache[key] = cmd;
+  }
+  return exec(cmd[0], [...cmd.slice(1), ...args], opts);
+}
+export async function listDir(dir, on = null) {
+  const opts = { timeout: 5000, ...(on ? { on } : {}) };
+  if (isWin(on, dir)) {
+    const r = await ps('param($d) if (Test-Path -LiteralPath $d -PathType Container) { Get-ChildItem -LiteralPath $d -Force -Name }', [dir], opts);
+    return r.code === 0 ? linesOf(r.stdout).map((l) => l.trim()).filter(Boolean) : [];
+  }
+  const r = await exec("ls", ["-1"], { cwd: dir, ...opts }).catch(() => null);
+  return r?.code === 0 ? linesOf(r.stdout).map((l) => l.trim()).filter(Boolean) : [];
+}
 
 export const PAIRS = "coderwriter.pairs";
 export const PREFS = "coderwriter.prefs";
@@ -104,14 +172,48 @@ export const keyFile = (m) => `${keyDir()}/${m.id}.key`;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const toml = (v) => JSON.stringify(String(v)); // a TOML basic string
 
+// Detached child runner for Unix (Linux & macOS): runs a command in a new session
+// (setsid) with a 5s hard timeout so an interactive shell probing PATH or an env var
+// cannot touch /dev/tty or steal the terminal's foreground process group on macOS
+// (which has no `setsid` CLI, but ships `/usr/bin/perl` with POSIX::setsid).
+const DETACH_SH = String.raw`cw_mode=none; cw_r=; cw_t=
+if command -v setsid >/dev/null 2>&1; then
+  cw_mode=setsid
+  cw_r=setsid; setsid -w true >/dev/null 2>&1 && cw_r="setsid -w"
+  if command -v timeout >/dev/null 2>&1; then cw_t="timeout -k 1 5"
+  elif command -v gtimeout >/dev/null 2>&1; then cw_t="gtimeout -k 1 5"; fi
+elif command -v perl >/dev/null 2>&1 && perl -MPOSIX -e 1 >/dev/null 2>&1; then
+  cw_mode=perl
+elif command -v python3 >/dev/null 2>&1 && { [ "$(uname -s 2>/dev/null)" != Darwin ] || xcode-select -p >/dev/null 2>&1; }; then
+  cw_mode=python
+elif command -v timeout >/dev/null 2>&1 && timeout --foreground -k 1 5 true >/dev/null 2>&1; then
+  cw_t="timeout --foreground -k 1 5"
+fi
+cw_run() {
+  case "$cw_mode" in
+    setsid) $cw_r $cw_t "$@" ;;
+    perl) perl -MPOSIX -e 'my $p=fork; exit 1 if !defined $p; if(!$p){POSIX::setsid() or exit 1; exec @ARGV; exit 127} $SIG{ALRM}=sub{kill "KILL",-$p; exit 124}; alarm 5; waitpid($p,0); exit($?>>8)' -- "$@" ;;
+    python) python3 -I -c 'import os,signal,subprocess,sys
+p=subprocess.Popen(sys.argv[1:],start_new_session=True)
+try: sys.exit(p.wait(5))
+except subprocess.TimeoutExpired:
+  try: os.killpg(p.pid,signal.SIGKILL)
+  except OSError: pass
+  sys.exit(124)' "$@" ;;
+    *) $cw_t "$@" ;;
+  esac
+}`;
+
 // Loads the key into the environment, starts the relay (relay.js) to the model's server,
 // then runs Codex against the relay. The key itself never sits in argv: a file is read
 // here, and an env var missing from herdr-core's environment is asked of the person's
-// interactive shell (where it is usually exported). The relay goes when Codex does.
+// interactive shell (detached from /dev/tty so macOS keeps Codex in the foreground).
 const KEY_LOADER = 'mode=$1; name=$2; file=$3; up=$4; conf=$5; relay=$6; shift 6; ' +
   'case "$mode" in ' +
   'file) if [ -r "$file" ]; then v=$(cat "$file"); export "$name=$v"; else echo "coderwriter: no saved API key ($file)" >&2; fi ;; ' +
-  'env) eval "cur=\\${$name:-}"; if [ -z "$cur" ] && [ -n "$SHELL" ]; then cur=$("$SHELL" -ic "printf %s \\"\\$$name\\"" 2>/dev/null </dev/null); ' +
+  `env) eval "cur=\\\${$name:-}"; if [ -z "$cur" ] && [ -n "$SHELL" ]; then\n${DETACH_SH}\n` +
+  'if [ "$cw_mode" = none ]; then case "$SHELL" in */csh|*/tcsh) ;; *) cur=$(cw_run "$SHELL" -lc "printf %s \\"\\$$name\\"" 2>/dev/null </dev/null) ;; esac; ' +
+  'else cur=$(cw_run "$SHELL" -ic "printf %s \\"\\$$name\\"" 2>/dev/null </dev/null); fi; ' +
   'if [ -n "$cur" ]; then export "$name=$cur"; else echo "coderwriter: $name is not set" >&2; fi; fi ;; ' +
   'esac; ' +
   'pf=$(mktemp) || exit 1; python3 -I -c "$relay" "$up" "$pf" & rp=$!; ' +
@@ -121,7 +223,25 @@ const KEY_LOADER = 'mode=$1; name=$2; file=$3; up=$4; conf=$5; relay=$6; shift 6
   'if [ -z "$port" ]; then echo "coderwriter: the model relay did not start (is python3 installed?)" >&2; exit 1; fi; ' +
   '"$@" -c "$conf=\\"http://127.0.0.1:$port\\""';
 
-export function customArgv(m) {
+function winCustomArgv(mode, name, file, up, conf, codexArgs) {
+  const cfg = JSON.stringify({ mode, name, file, conf, argv: codexArgs });
+  const script = [
+    `$env:_CW_RUN = ${psQuote(cfg)}`,
+    `$relay = ${psQuote(RELAY_PY)}`,
+    `$up = ${psQuote(up)}`,
+    `$py = $null`,
+    `foreach ($c in @(@('py','-3'), @('python'), @('python3'))) {`,
+    `  try { $v = (& $c[0] @($c[1..($c.Length-1)] + @('-c','import sys; print(sys.version_info[0])')) 2>$null); if ($LASTEXITCODE -eq 0 -and "$v".Trim() -eq '3') { $py = $c; break } } catch {}`,
+    `}`,
+    `if (-not $py) { [Console]::Error.WriteLine('coderwriter: python 3 is required for custom models'); exit 1 }`,
+    `$a = @(); if ($py.Length -gt 1) { $a += $py[1..($py.Length-1)] }`,
+    `$a += @('-I', '-c', $relay, $up, '--run')`,
+    `& $py[0] @a; exit $LASTEXITCODE`,
+  ].join("; ");
+  return ["powershell", "-NoProfile", "-Command", script];
+}
+
+export function customArgv(m, extraCodexArgs = [], opts = {}) {
   const pid = providerId(m);
   const conf = [
     "-c", `model_providers.${pid}.name=${toml(m.name || m.model)}`,
@@ -134,8 +254,11 @@ export function customArgv(m) {
   conf.push("-c", "features.apps=false", "-c", "features.memories=false");
   // Codex's base_url is the relay's, known only once it listens: KEY_LOADER adds it.
   const mode = m.key === "none" || (m.key === "env" && !ENV_NAME.test(m.env ?? "")) ? "none" : m.key;
-  return ["sh", "-c", KEY_LOADER, "sh", mode, keyEnvName(m), keyFile(m), String(m.base_url).replace(/\/+$/, ""),
-    `model_providers.${pid}.base_url`, RELAY_PY, ...BASE_RUN.codex, ...conf];
+  const up = String(m.base_url).replace(/\/+$/, "");
+  const confKey = `model_providers.${pid}.base_url`;
+  const codexArgs = [...BASE_RUN.codex, ...conf, ...extraCodexArgs];
+  if (opts.win) return winCustomArgv(mode, keyEnvName(m), keyFile(m), up, confKey, codexArgs);
+  return ["sh", "-c", KEY_LOADER, "sh", mode, keyEnvName(m), keyFile(m), up, confKey, RELAY_PY, ...codexArgs];
 }
 
 // How each agent starts with no extra flags: Herdr's own commands for them.
@@ -173,33 +296,35 @@ export function joinArgs(args) {
 //   -ic, and csh/tcsh (which take -l only alone) run -ic.
 // - A POSIX `sh` child prints PATH, so fish's list-valued $PATH arrives colon-separated;
 //   markers skip anything the rc files print.
-// - setsid detaches the shell from the agent's terminal: an interactive shell in a
-//   background process group of a PTY is stopped by SIGTTIN/SIGTTOU (and timeout with it).
-//   timeout -k escalates to SIGKILL, which an interactive bash can't ignore. Without
-//   setsid, timeout --foreground stays in the terminal's foreground group instead.
-const PATH_LOADER = String.raw`
+// - Always detaches the interactive shell into a new session (setsid, or POSIX::setsid
+//   via perl/python3 on macOS where `setsid` is absent) with a 5s SIGKILL timeout: an
+//   interactive shell attached to the PTY calls tcsetpgrp() and steals the terminal's
+//   foreground process group from `sh`, leaving the exec'd agent in the background. If no
+//   detacher is available, fall back to non-interactive `-lc` so foreground is kept.
+const PATH_LOADER = `
 if [ -n "$SHELL" ]; then
   set -f
-  R=; T=
-  if command -v setsid >/dev/null 2>&1; then
-    R=setsid; setsid -w true >/dev/null 2>&1 && R="setsid -w"
-    command -v timeout >/dev/null 2>&1 && T="timeout -k 1 5"
-  elif command -v timeout >/dev/null 2>&1 && timeout --foreground -k 1 5 true >/dev/null 2>&1; then
-    T="timeout --foreground -k 1 5"
-  fi
-  _CW_PRINT='printf "\n__CW_PATH__%s__CW_PATH__\n" "$PATH"'; export _CW_PRINT
+${DETACH_SH}
+  _CW_PRINT='printf "\\n__CW_PATH__%s__CW_PATH__\\n" "$PATH"'; export _CW_PRINT
   cw_get() {
-    cw_out=$($R $T "$SHELL" "$1" 'sh -c "$_CW_PRINT"' 2>/dev/null </dev/null)
-    printf '%s\n' "$cw_out" | sed -n 's/^__CW_PATH__\(.*\)__CW_PATH__$/\1/p' | tail -n 1
+    cw_out=$(cw_run "$SHELL" "$1" 'sh -c "$_CW_PRINT"' 2>/dev/null </dev/null)
+    printf '%s\\n' "$cw_out" | sed -n 's/^__CW_PATH__\\(.*\\)__CW_PATH__$/\\1/p' | tail -n 1
   }
-  case "$SHELL" in
-    */bash) cw_a=$(cw_get -lic); cw_b=$(cw_get -ic) ;;
-    */csh|*/tcsh) cw_a=$(cw_get -ic); cw_b= ;;
-    *) cw_a=$(cw_get -lic); cw_b= ;;
-  esac
+  if [ "$cw_mode" = none ]; then
+    case "$SHELL" in
+      */csh|*/tcsh) cw_a=; cw_b= ;;
+      *) cw_a=$(cw_get -lc); cw_b= ;;
+    esac
+  else
+    case "$SHELL" in
+      */bash) cw_a=$(cw_get -lic); cw_b=$(cw_get -ic) ;;
+      */csh|*/tcsh) cw_a=$(cw_get -ic); cw_b= ;;
+      *) cw_a=$(cw_get -lic); cw_b= ;;
+    esac
+  fi
   unset _CW_PRINT
   if [ -n "$cw_a$cw_b" ]; then
-    cw_p=; cw_list=$(IFS=:; printf '%s\n' $cw_a $cw_b $PATH)
+    cw_p=; cw_list=$(IFS=:; printf '%s\\n' $cw_a $cw_b $PATH)
     IFS='
 '
     for cw_d in $cw_list; do
@@ -211,18 +336,19 @@ if [ -n "$SHELL" ]; then
   set +f
 fi
 exec "$@"`;
-export const withShellPath = (argv) => (argv.length ? ["sh", "-c", PATH_LOADER, "sh", ...argv] : argv);
+export const withShellPath = (argv, opts = {}) => (!argv.length || isWin(opts.machine ?? null, opts.folder ?? null) ? argv : ["sh", "-c", PATH_LOADER, "sh", ...argv]);
 
 // The argv a pair starts an agent with: its base command plus the person's flags, plus
 // (with a role) that role's model and effort.
 export function launchArgv(agent, role = null, opts = {}) {
-  if (agent.key === CMD) return splitArgs(agent.command ?? "");
+  const extraAfter = opts.extra ?? [];
+  if (agent.key === CMD) return [...splitArgs(agent.command ?? ""), ...extraAfter];
   const m = customModel(agent.key);
   // Custom models run Codex, so they take Codex's flags.
-  if (m) return [...customArgv(m), ...splitArgs(prefs().flags.codex ?? "")];
+  if (m) return customArgv(m, [...splitArgs(prefs().flags.codex ?? ""), ...extraAfter], { win: Boolean(opts.win) });
   const base = BASE_RUN[agent.key] ?? agent.run;
   const extra = splitArgs(prefs().flags[agent.key] ?? "");
-  return [...base, ...extra, ...tuneArgs(agent.key, role, extra, opts)];
+  return [...base, ...extra, ...tuneArgs(agent.key, role, extra, opts), ...extraAfter];
 }
 export function setPrefs(patch) { setShared(PREFS, { ...prefs(), autoDefault: 1, ...patch }); }
 
@@ -251,7 +377,18 @@ export function stop(tab) {
 
 class Cancelled extends Error {}
 
-const sleep = (ms) => exec("sleep", [String(ms / 1000)]).catch(() => null);
+let sleepImpl = null;
+export function setSleep(fn) { sleepImpl = fn; }
+const sleep = (ms) => {
+  if (sleepImpl) return Promise.resolve().then(() => sleepImpl(ms)).catch(() => fallbackSleep(ms));
+  return fallbackSleep(ms);
+};
+const fallbackSleep = (ms) => {
+  if (typeof setTimeout === "function") return new Promise((r) => setTimeout(r, ms));
+  return isLocalWindows()
+    ? exec("powershell", ["-NoProfile", "-Command", `Start-Sleep -Milliseconds ${Math.max(1, Math.round(ms))}`]).catch(() => null)
+    : exec("sleep", [String(ms / 1000)]).catch(() => null);
+};
 
 function status(address) {
   const t = terminals().find((x) => x.address === address);
@@ -404,7 +541,9 @@ async function fresh(tab, g, who, role) {
   const cmd = CLEAR[who?.agent];
   if (!cmd || !who.t) return;
   await ready(tab, g, who.t, role);
-  const r = await exec("sh", ["-c", SEND_COMMAND, "sh", who.t, cmd], { timeout: 30000 }).catch(() => null);
+  const r = isLocalWindows()
+    ? await ps('param($t,$c) Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE -ErrorAction SilentlyContinue; & hc send --json $t $c; exit $LASTEXITCODE', [who.t, cmd], { timeout: 30000 }).catch(() => null)
+    : await exec("sh", ["-c", SEND_COMMAND, "sh", who.t, cmd], { timeout: 30000 }).catch(() => null);
   if (gen[tab] !== g) throw new Cancelled();
   if (r?.code !== 0) { update(tab, { note: `Could not clear the ${role}'s conversation: it keeps it` }); return; }
   await sleep(2000);
@@ -430,11 +569,21 @@ const FIND_SKILL = 'for n in "$@"; do for f in ".claude/skills/$n/SKILL.md" ".ag
   '"$HOME/.claude/skills/$n/SKILL.md" "$HOME/.agents/skills/$n/SKILL.md" "$HOME/.codex/skills/$n/SKILL.md" "$HOME/.gemini/skills/$n/SKILL.md" "$HOME/.gemini/config/skills/$n/SKILL.md" ' +
   '"$HOME"/.claude/plugins/cache/*/*/*/skills/"$n"/SKILL.md "$HOME"/.codex/plugins/cache/*/*/*/skills/"$n"/SKILL.md; do ' +
   'if [ -f "$f" ]; then case "$f" in /*) ;; *) f="$PWD/$f" ;; esac; printf "%s\\t%s\\n" "$n" "$f"; break; fi; done; done';
+const WIN_FIND_SKILL = '$cwd=(Get-Location).Path; foreach($n in $args){ $hit=$null; ' +
+  'foreach($p in @((Join-Path $cwd ".claude/skills/$n/SKILL.md"),(Join-Path $cwd ".agents/skills/$n/SKILL.md"),(Join-Path $cwd ".agent/skills/$n/SKILL.md"),(Join-Path $cwd ".codex/skills/$n/SKILL.md"),(Join-Path $cwd ".gemini/skills/$n/SKILL.md"),' +
+  '(Join-Path $HOME ".claude/skills/$n/SKILL.md"),(Join-Path $HOME ".agents/skills/$n/SKILL.md"),(Join-Path $HOME ".codex/skills/$n/SKILL.md"),(Join-Path $HOME ".gemini/skills/$n/SKILL.md"),(Join-Path $HOME ".gemini/config/skills/$n/SKILL.md"))){ ' +
+  'if(Test-Path -LiteralPath $p -PathType Leaf){ $hit=$p; break } } ' +
+  'if(-not $hit){ foreach($g in @((Join-Path $HOME ".claude/plugins/cache/*/*/*/skills/$n/SKILL.md"),(Join-Path $HOME ".codex/plugins/cache/*/*/*/skills/$n/SKILL.md"))){ ' +
+  '$m=Get-ChildItem -Path $g -File -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -First 1; if($m){ $hit=$m.FullName; break } } } ' +
+  'if($hit){ Write-Output "$n`t$hit" } }';
 // { lens, security, ponytail }: each skill's SKILL.md path, or null.
 export async function findSkills(folder, machine) {
-  const r = await exec("sh", ["-c", FIND_SKILL, "sh", ...Object.values(SKILLS).map((s) => s.skill)],
-    { cwd: folder, timeout: 10000, ...(machine ? { on: machine } : {}) }).catch(() => null);
-  const at = Object.fromEntries((r?.stdout ?? "").split("\n").filter(Boolean).map((l) => l.split("\t")));
+  const names = Object.values(SKILLS).map((s) => s.skill);
+  const opts = { cwd: folder, timeout: 10000, ...(machine ? { on: machine } : {}) };
+  const r = isWin(machine, folder)
+    ? await ps(WIN_FIND_SKILL, names, opts).catch(() => null)
+    : await exec("sh", ["-c", FIND_SKILL, "sh", ...names], opts).catch(() => null);
+  const at = Object.fromEntries(linesOf(r?.stdout).filter(Boolean).map((l) => { const i = l.indexOf("\t"); return i > 0 ? [l.slice(0, i), l.slice(i + 1)] : null; }).filter(Boolean));
   return Object.fromEntries(Object.entries(SKILLS).map(([k, s]) => [k, at[s.skill] ?? null]));
 }
 // Ask (a dialog) whether to audit the pair now. The dialog sends the answer back to the
@@ -531,7 +680,11 @@ export function feedbackBrief(p) {
 }
 
 function where(p) { return p.machine ? { on: p.machine } : {}; }
-function join(folder, rel) { return folder.endsWith("/") ? folder + rel : `${folder}/${rel}`; }
+const join = joinPath;
+function gitExec(p, args, timeout = 30000) {
+  return exec("git", args, { cwd: p.folder, timeout, ...where(p) });
+}
+const pairIsWin = (p) => isWin(p?.machine ?? null, p?.folder ?? null);
 
 async function verdictOf(p, round) {
   const path = join(p.folder, `${REVIEW_DIR}/review-${round}.md`);
@@ -567,8 +720,8 @@ const TEST_PATH = /(^|\/)(tests?|__tests__|spec)\/|[._-](test|spec)\.[^/]+$|(^|\
 async function coderTouchedTests(p, round) {
   const from = p.tested?.[round - 1], to = p.checkpoints?.[round];
   if (!from || !to) return [];
-  const r = await sh(p, 'git diff --name-only "$1" "$2"', [from, to]).catch(() => null);
-  return (r?.stdout ?? "").split("\n").filter((f) => f && TEST_PATH.test(f));
+  const r = await gitExec(p, ["diff", "--name-only", from, to]).catch(() => null);
+  return linesOf(r?.stdout).filter((f) => f && TEST_PATH.test(f));
 }
 // The tester goes first so the test command, run next, includes the tests it wrote.
 export const teamStageIds = (tester) => [...(tester ? ["tester"] : []), "tests", "quality", "security"];
@@ -582,6 +735,53 @@ const roleOf = (p, role) => p.roles?.[role] ?? p[role] ?? null;
 async function sh(p, script, args = [], timeout = 30000) {
   return exec("sh", ["-c", script, "sh", ...args], { cwd: p.folder, timeout, ...where(p) });
 }
+async function writeRepoFile(p, rel, content, { append = false } = {}) {
+  if (!pairIsWin(p)) {
+    const r = await sh(p, 'mkdir -p "$(dirname "$1")" && if [ "$3" = 1 ]; then printf "%s" "$2" >> "$1"; else printf "%s" "$2" > "$1"; fi',
+      [rel, content, append ? "1" : "0"]);
+    return r.code === 0 ? { ok: true } : { ok: false, err: (r.stderr || "").trim() };
+  }
+  const abs = join(p.folder, rel);
+  const slash = abs.replace(/\\/g, "/").lastIndexOf("/");
+  const parent = slash > 0 ? abs.slice(0, slash) : "";
+  if (!p.machine) {
+    try {
+      if (parent) {
+        const mk = await ps('param($d) [IO.Directory]::CreateDirectory($d) | Out-Null', [parent], { timeout: 10000 });
+        if (mk.code !== 0) return { ok: false, err: (mk.stderr || "could not create folder").trim() };
+      }
+      const existing = await readTextFile(abs);
+      await writeTextFile(abs, append && existing != null ? existing + content : content, existing);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, err: String(e.message ?? e) };
+    }
+  }
+  const r = await ps('param($f,$t,$a) $d=[IO.Path]::GetDirectoryName($f); if($d){[IO.Directory]::CreateDirectory($d)|Out-Null}; $enc=[Text.UTF8Encoding]::new($false); if($a -eq "1"){[IO.File]::AppendAllText($f,$t,$enc)}else{[IO.File]::WriteAllText($f,$t,$enc)}',
+    [abs, content, append ? "1" : "0"], { cwd: p.folder, timeout: 30000, ...where(p) });
+  return r.code === 0 ? { ok: true } : { ok: false, err: (r.stderr || "").trim() };
+}
+async function prepareRepoFile(p, rel) {
+  if (!pairIsWin(p)) return sh(p, 'mkdir -p "$(dirname "$1")" && rm -f "$1"', [rel]);
+  return ps('param($f) $d=[IO.Path]::GetDirectoryName($f); if($d){[IO.Directory]::CreateDirectory($d)|Out-Null}; Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue',
+    [join(p.folder, rel)], { cwd: p.folder, timeout: 10000, ...where(p) });
+}
+async function copyRepoFile(p, srcRel, dstDirRel, dstName) {
+  if (!pairIsWin(p)) return sh(p, 'mkdir -p "$1" && if [ -f "$2" ]; then cp "$2" "$1/$3"; fi', [dstDirRel, srcRel, dstName]);
+  return ps('param($d,$s,$n) [IO.Directory]::CreateDirectory($d)|Out-Null; if(Test-Path -LiteralPath $s -PathType Leaf){ Copy-Item -LiteralPath $s -Destination (Join-Path $d $n) -Force }',
+    [join(p.folder, dstDirRel), join(p.folder, srcRel), dstName], { cwd: p.folder, timeout: 10000, ...where(p) });
+}
+async function removeRepoFiles(p, rels) {
+  if (!rels.length) return;
+  if (!pairIsWin(p)) return sh(p, 'rm -f "$@"', rels);
+  return ps('foreach($f in $args){ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }',
+    rels.map((r) => join(p.folder, r)), { cwd: p.folder, timeout: 10000, ...where(p) });
+}
+async function cleanRoundFiles(p) {
+  if (!pairIsWin(p)) return sh(p, 'rm -rf "$1"/review-*.md "$1"/tests-*.txt "$1"/round-* "$1"/handover.md "$1"/commit.md 2>/dev/null || true', [REVIEW_DIR]);
+  return ps('param($d) if(Test-Path -LiteralPath $d -PathType Container){ foreach($pat in @("review-*.md","tests-*.txt","round-*","handover.md","commit.md")){ Get-ChildItem -LiteralPath $d -Filter $pat -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue } }',
+    [join(p.folder, REVIEW_DIR)], { cwd: p.folder, timeout: 15000, ...where(p) });
+}
 // A stage report: pass / fail, or missing / unknown (no file, no verdict line).
 async function readStage(p, rel) {
   let text = null;
@@ -593,13 +793,15 @@ async function readStage(p, rel) {
 
 async function testsStage(tab, g, round) {
   const pass = await runTests(tab, round);
-  const t = pair(tab).tests ?? {};
+  const p = pair(tab), t = p.tests ?? {};
   if (pass) return { state: "pass", text: null, file: t.file };
-  const tail = await sh(pair(tab), 'tail -n 60 "$1" 2>/dev/null', [t.file]).catch(() => null);
+  let text = null;
+  try { text = await readTextFile(join(p.folder, t.file), where(p)); } catch { text = null; }
+  const tail = text == null ? "" : linesOf(text.replace(/\s+$/, "")).slice(-60).join("\n").trimEnd();
   const why = t.error ?? `exit code ${t.code}`;
   return { state: "fail", file: t.file,
     text: `1. The test command \`${t.cmd}\` fails (${why}); full output in ${t.file}. Fix the code, not the tests.\n\n` +
-      ((tail?.stdout ?? "").trim() ? "Last lines of the output:\n\n```\n" + tail.stdout.trimEnd() + "\n```" : "It printed nothing.") };
+      (tail.trim() ? "Last lines of the output:\n\n```\n" + tail + "\n```" : "It printed nothing.") };
 }
 
 // Quality and Security are the reviewer's two checks, one message each, in that order.
@@ -648,7 +850,7 @@ async function agentStage(tab, g, round, id, found) {
   const p = pair(tab), s = STAGES[id], who = roleOf(p, s.role);
   if (!who?.t) return { state: "missing", text: null, file: null, why: `no ${s.role} agent` };
   const file = `${REVIEW_DIR}/round-${round}/${id}.md`;
-  await sh(p, 'mkdir -p "$(dirname "$1")" && rm -f "$1"', [file]);
+  await prepareRepoFile(p, file);
   const brief = s.brief(p, round, file, found);
   await say(tab, g, who.t, s.role, brief);
   return remind(tab, g, who.t, s.role, file, () => readStage(pair(tab), file),
@@ -687,7 +889,7 @@ async function teamRound(tab, g) {
   if (gen[tab] !== g) throw new Cancelled();
   if (!safety.ok && safety.sig !== p.safetyAck) return pauseForSafety(tab, safety.issues, safety.sig);
   const ids = teamStages(p);
-  await sh(p, 'mkdir -p "$1" && if [ -f "$2" ]; then cp "$2" "$1/coder.md"; fi', [`${REVIEW_DIR}/round-${round}`, CODER_NOTES]).catch(() => null);
+  await copyRepoFile(p, CODER_NOTES, `${REVIEW_DIR}/round-${round}`, "coder.md").catch(() => null);
   const touched = ids.includes("tester") ? await coderTouchedTests(p, round) : [];
   update(tab, { touchedTests: touched });
   const found = await findSkills(p.folder, p.machine);
@@ -724,8 +926,8 @@ async function teamRound(tab, g) {
   if (gen[tab] !== g) throw new Cancelled();
   if (!postGit.ok) return pauseForSafety(tab, [postGit.reason], "git");
   const file = `${REVIEW_DIR}/review-${round}.md`;
-  const w = await sh(pair(tab), 'mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1"', [file, combine(round, results)]);
-  if (w.code !== 0) throw new Error(`Could not write ${file}: ${(w.stderr || "").trim()}`);
+  const w = await writeRepoFile(pair(tab), file, combine(round, results));
+  if (!w.ok) throw new Error(`Could not write ${file}: ${w.err}`);
   const v = await verdictOf(pair(tab), round);
   let repeats = [];
   if (v.verdict === "changes" && round - 1 > (p.taskStart ?? 0)) repeats = repeatedFindings((await verdictOf(pair(tab), round - 1)).text, v.text);
@@ -809,7 +1011,23 @@ const AGY_PM_MD = [
   CHARTERS.pm,
   "",
 ].join("\n");
-async function ensureAgyPmAgent(machine) {
+async function ensureAgyPmAgent(machine, folder = null) {
+  if (isWin(machine, folder)) {
+    if (!machine) {
+      try {
+        const dir = join(home(), `.gemini/config/agents/${AGY_PM_AGENT}`);
+        const mk = await ps('param($d) [IO.Directory]::CreateDirectory($d) | Out-Null', [dir], { timeout: 10000 });
+        if (mk.code !== 0) return false;
+        const file = join(dir, "agent.md");
+        const before = await readTextFile(file);
+        await writeTextFile(file, AGY_PM_MD, before);
+        return true;
+      } catch { return false; }
+    }
+    const r = await ps('param($n,$c) $d=Join-Path $HOME ".gemini/config/agents/$n"; [IO.Directory]::CreateDirectory($d)|Out-Null; [IO.File]::WriteAllText((Join-Path $d "agent.md"),$c,[Text.UTF8Encoding]::new($false))',
+      [AGY_PM_AGENT, AGY_PM_MD], { timeout: 10000, on: machine }).catch(() => null);
+    return r?.code === 0;
+  }
   const script = 'dir="$HOME/.gemini/config/agents/$1"; mkdir -p "$dir" && printf "%s" "$2" > "$dir/agent.md"';
   const r = await exec("sh", ["-c", script, "sh", AGY_PM_AGENT, AGY_PM_MD], { timeout: 10000, ...(machine ? { on: machine } : {}) }).catch(() => null);
   return r?.code === 0;
@@ -874,15 +1092,15 @@ async function logProgress(tab) {
   const p = pair(tab), at = p.plan.at, s = p.plan.tasks[at];
   const sha = await snapshot(p, `subtask-${at + 1}`, `coderwriter: subtask ${at + 1} approved`);
   const from = at ? p.subtaskBase : p.checkpoints?.[0];
-  const stat = from && sha ? await sh(p, 'git diff --stat "$1" "$2" -- . ":(exclude)$3"', [from, sha, REVIEW_DIR]).catch(() => null) : null;
+  const stat = from && sha ? await gitExec(p, ["diff", "--stat", from, sha, "--", ".", `:(exclude)${REVIEW_DIR}`]).catch(() => null) : null;
   let notes = null;
   try { notes = await readTextFile(join(p.folder, CODER_NOTES), where(p)); } catch { notes = null; }
   const head = at ? "" : `# Progress on ${PLAN}\n\nThe subtasks approved so far. Their changes are in the working tree, uncommitted.\n\n`;
   const entry = [`## ${at + 1}. ${s.title}`, "", `Approved in round ${p.round} (rounds ${(p.taskStart ?? 0) + 1}–${p.round}).`,
     ...((stat?.stdout ?? "").trim() ? ["", "Files changed:", "", "```", stat.stdout.trimEnd(), "```"] : []),
     "", "The coder's notes:", "", (notes ?? "").trim() || "(none)", "", ""].join("\n");
-  await sh(p, 'mkdir -p "$(dirname "$1")" && if [ "$4" = new ]; then printf "%s" "$2" > "$1"; else printf "%s" "$2" >> "$1"; fi && rm -f "$3"',
-    [PROGRESS, head + entry, CODER_NOTES, at ? "add" : "new"]).catch(() => null);
+  await writeRepoFile(p, PROGRESS, head + entry, { append: Boolean(at) }).catch(() => null);
+  await removeRepoFiles(p, [CODER_NOTES]).catch(() => null);
   update(tab, { subtaskBase: sha ?? null });
 }
 export function pmBrief(task, constraints = "") {
@@ -925,7 +1143,7 @@ function reportBrief(p) {
 }
 // The plan's subtasks: [{ title, body }] from its "## <n>. <title>" headings.
 export function planTasks(text) {
-  return (text ?? "").split(/^##[ \t]+(?=\d+[.)])/m).slice(1).map((part) => {
+  return (text ?? "").replace(/\r\n/g, "\n").split(/^##[ \t]+(?=\d+[.)])/m).slice(1).map((part) => {
     const [head, ...rest] = part.split("\n");
     return { title: head.replace(/^\d+[.)]\s*/, "").trim(), body: rest.join("\n").trim() };
   });
@@ -953,10 +1171,19 @@ const DIFF_OUTSIDE = 'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exi
   'real=$(git rev-parse --path-format=absolute --git-path index); [ -f "$real" ] && cp -p "$real" "$idx" || rm -f "$idx"; ' +
   'GIT_INDEX_FILE="$idx" git add -A :/ >/dev/null 2>&1 || exit 1; ' +
   'GIT_INDEX_FILE="$idx" git diff --cached --name-only "$1" -- . ":(exclude)$2"';
+const WIN_DIFF_OUTSIDE = 'param($base,$rev) git rev-parse --is-inside-work-tree *>$null; if($LASTEXITCODE -ne 0){exit 0}; ' +
+  '$idx=[IO.Path]::GetTempFileName(); try { ' +
+  '$real=(git rev-parse --path-format=absolute --git-path index 2>$null); $real=if($real){"$real".Trim()}else{""}; ' +
+  'if($real -and (Test-Path -LiteralPath $real -PathType Leaf)){ Copy-Item -LiteralPath $real -Destination $idx -Force } else { Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue }; ' +
+  '$env:GIT_INDEX_FILE=$idx; git add -A ":/" *>$null; if($LASTEXITCODE -ne 0){exit 1}; ' +
+  'git diff --cached --name-only $base "--" . ":(exclude)$rev"; exit $LASTEXITCODE ' +
+  '} finally { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue }';
 async function touchedFiles(p, base) {
   if (!base) return [];
-  const r = await sh(p, DIFF_OUTSIDE, [base, REVIEW_DIR]).catch(() => null);
-  return (r?.stdout ?? "").split("\n").filter(Boolean);
+  const r = pairIsWin(p)
+    ? await ps(WIN_DIFF_OUTSIDE, [base, REVIEW_DIR], { cwd: p.folder, timeout: 30000, ...where(p) }).catch(() => null)
+    : await sh(p, DIFF_OUTSIDE, [base, REVIEW_DIR]).catch(() => null);
+  return linesOf(r?.stdout).filter(Boolean);
 }
 
 // Deterministically revert only the named files back to how they were at `base` (restoring
@@ -972,24 +1199,32 @@ const REVERT_FILES = 'top=$(git rev-parse --show-toplevel) && cd "$top" || exit 
   '    rm -f -- "$f" || exit 1; ' +
   '  fi; ' +
   'done';
-const isSafeRelPath = (f) => Boolean(f) && !f.startsWith("/") && f !== ".." && !f.startsWith("../") && !f.includes("/../")
+const WIN_REVERT_FILES = '$base=$args[0]; $top=(git rev-parse --show-toplevel 2>$null); if($LASTEXITCODE -ne 0 -or -not $top){exit 1}; ' +
+  'Set-Location -LiteralPath "$top".Trim(); ' +
+  'for($i=1; $i -lt $args.Length; $i++){ $f=$args[$i]; if(-not $f){continue}; ' +
+  'git cat-file -e "${base}:${f}" *>$null; if($LASTEXITCODE -eq 0){ git restore "--source=$base" --worktree "--" $f; if($LASTEXITCODE -ne 0){exit 1} } ' +
+  'else { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }';
+const isSafeRelPath = (f) => Boolean(f) && !f.startsWith("/") && !f.includes("\\") && !/^[A-Za-z]:/.test(f)
+  && f !== ".." && !f.startsWith("../") && !f.includes("/../")
   && f !== ".git" && !f.startsWith(".git/") && f !== REVIEW_DIR && !f.startsWith(`${REVIEW_DIR}/`);
 async function revertFiles(p, base, files) {
   const safe = (files ?? []).filter(isSafeRelPath);
   if (!base || !safe.length) return false;
-  const r = await sh(p, REVERT_FILES, [base, ...safe], 60000).catch(() => null);
+  const r = pairIsWin(p)
+    ? await ps(WIN_REVERT_FILES, [base, ...safe], { cwd: p.folder, timeout: 60000, ...where(p) }).catch(() => null)
+    : await sh(p, REVERT_FILES, [base, ...safe], 60000).catch(() => null);
   return r?.code === 0;
 }
 
 // Verify git HEAD and branch did not move (catches accidental git commit / reset / checkout).
-const GIT_HEAD = 'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 3; ' +
-  'git rev-parse -q --verify HEAD 2>/dev/null || echo ""; ' +
-  'git rev-parse --abbrev-ref HEAD 2>/dev/null || echo ""';
 async function gitHeadInfo(p) {
-  const r = await sh(p, GIT_HEAD, [], 10000).catch(() => null);
-  if (!r || r.code !== 0) return null;
-  const [head = "", branch = ""] = (r.stdout ?? "").split("\n").map((s) => s.trim());
-  return { head: head || null, branch: branch || null };
+  const inside = await gitExec(p, ["rev-parse", "--is-inside-work-tree"], 10000).catch(() => null);
+  if (!inside || inside.code !== 0) return null;
+  const [h, b] = await Promise.all([
+    gitExec(p, ["rev-parse", "-q", "--verify", "HEAD"], 10000).catch(() => null),
+    gitExec(p, ["rev-parse", "--abbrev-ref", "HEAD"], 10000).catch(() => null),
+  ]);
+  return { head: h?.code === 0 ? h.stdout.trim() || null : null, branch: b?.code === 0 ? b.stdout.trim() || null : null };
 }
 const shortSha = (s) => (s ? s.slice(0, 7) : "none");
 async function checkGitIntegrity(tab, role = "writer") {
@@ -1041,11 +1276,11 @@ export function analyzeSafety({ deletedFiles = [], numstat = [], skippedTestFile
 async function checkDestruction(p, fromSha, toSha) {
   if (!fromSha || !toSha || fromSha === toSha) return { ok: true, issues: [], sig: "" };
   const [delR, statR] = await Promise.all([
-    sh(p, 'git diff --name-only --diff-filter=D "$1" "$2" -- . ":(exclude)$3"', [fromSha, toSha, REVIEW_DIR]).catch(() => null),
-    sh(p, 'git diff --numstat "$1" "$2" -- . ":(exclude)$3"', [fromSha, toSha, REVIEW_DIR]).catch(() => null),
+    gitExec(p, ["diff", "--name-only", "--diff-filter=D", fromSha, toSha, "--", ".", `:(exclude)${REVIEW_DIR}`]).catch(() => null),
+    gitExec(p, ["diff", "--numstat", fromSha, toSha, "--", ".", `:(exclude)${REVIEW_DIR}`]).catch(() => null),
   ]);
-  const deletedFiles = (delR?.stdout ?? "").split("\n").filter(Boolean);
-  const numstat = (statR?.stdout ?? "").split("\n").filter(Boolean).map((line) => {
+  const deletedFiles = linesOf(delR?.stdout).filter(Boolean);
+  const numstat = linesOf(statR?.stdout).filter(Boolean).map((line) => {
     const [a, d, ...rest] = line.split("\t");
     return { added: a === "-" ? 0 : Number(a) || 0, deleted: d === "-" ? 0 : Number(d) || 0, file: rest.join("\t") };
   });
@@ -1053,9 +1288,9 @@ async function checkDestruction(p, fromSha, toSha) {
   if (p.kind !== "team") {
     const changedTests = numstat.map((x) => x.file).filter((f) => f && TEST_PATH.test(f));
     if (changedTests.length) {
-      const diffR = await sh(p, 'git diff -U0 "$1" "$2" -- "$@"', [fromSha, toSha, ...changedTests]).catch(() => null);
+      const diffR = await gitExec(p, ["diff", "-U0", fromSha, toSha, "--", ...changedTests]).catch(() => null);
       let cur = null;
-      for (const line of (diffR?.stdout ?? "").split("\n")) {
+      for (const line of linesOf(diffR?.stdout)) {
         if (line.startsWith("+++ b/")) cur = line.slice(6);
         else if (line.startsWith("+") && !line.startsWith("+++") && cur && TEST_SKIP_RE.test(line.slice(1))) {
           skippedTestFiles.push(cur);
@@ -1215,8 +1450,8 @@ async function writeDocs(tab, g) {
   await remind(tab, g, docs.t, "docs", DOCS, () => exists(pair(tab), DOCS), (ok) => !ok);
   const after = await snapshot(pair(tab), "after-docs", "coderwriter: after the docs writer");
   if (!before || !after) return;
-  const r = await sh(pair(tab), 'git diff --name-only "$1" "$2"', [before, after]).catch(() => null);
-  const changed = (r?.stdout ?? "").split("\n").filter(Boolean);
+  const r = await gitExec(pair(tab), ["diff", "--name-only", before, after]).catch(() => null);
+  const changed = linesOf(r?.stdout).filter(Boolean);
   const other = changed.filter((f) => !DOC_PATH.test(f) && !f.startsWith(`${REVIEW_DIR}/`));
   let still = other;
   if (other.length) {
@@ -1264,8 +1499,8 @@ async function afterApproval(tab, g) {
       return "next";
     }
   } else {
-    await sh(p, 'printf "%s" "$2" >> "$1"', [PROGRESS, `## Final check of the whole change\n\nApproved in round ${p.round} ` +
-      `(rounds ${(p.taskStart ?? 0) + 1}–${p.round}).\n\n`]).catch(() => null);
+    await writeRepoFile(p, PROGRESS, `## Final check of the whole change\n\nApproved in round ${p.round} ` +
+      `(rounds ${(p.taskStart ?? 0) + 1}–${p.round}).\n\n`, { append: true }).catch(() => null);
   }
   await writeDocs(tab, g);
   const pm = roleOf(pair(tab), "pm");
@@ -1450,11 +1685,101 @@ const HANDOVER_APPLY = [
   'printf "ACTION\\tapplied\\nTARGET\\t%s\\nSRC_BRANCH\\t%s\\nFILES\\t%s\\nPATH\\t%s\\n" "$target" "$cur" "$files" "$target_wt"',
 ].join("\n");
 
+const WIN_HANDOVER_MERGE = [
+  'param($rev, $target, $msg, $isWt)',
+  '$top = (git rev-parse --show-toplevel 2>$null); if ($LASTEXITCODE -ne 0 -or -not $top) { [Console]::Error.WriteLine("Not a git repository"); exit 1 }',
+  '$top = "$top".Trim(); Set-Location -LiteralPath $top',
+  'if (-not $target -or $target.StartsWith("-")) { [Console]::Error.WriteLine("Invalid branch name: $target"); exit 1 }',
+  'git check-ref-format --branch $target *>$null; if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine("Invalid branch name: $target"); exit 1 }',
+  '$cur = (git symbolic-ref --quiet --short HEAD 2>$null); $cur = if ($LASTEXITCODE -eq 0 -and $cur) { "$cur".Trim() } else { "" }',
+  'if (-not $cur) { [Console]::Error.WriteLine("Detached HEAD: checkout a branch before merging"); exit 1 }',
+  'git show-ref --verify --quiet "refs/heads/$target" *>$null; $targetExists = ($LASTEXITCODE -eq 0)',
+  '$targetWt = ""; $curWt = ""',
+  'foreach ($line in @(git worktree list --porcelain 2>$null)) {',
+  '  if ($line -like "worktree *") { $curWt = $line.Substring(9).Trim() }',
+  '  elseif ($line -eq "branch refs/heads/$target") { $targetWt = $curWt }',
+  '}',
+  '$dirty = @(git status --porcelain "--" . ":(exclude)$rev" 2>$null | Where-Object { $_ })',
+  '$ahead = 0',
+  'if ($targetExists) { $a = (git rev-list --count "$target..HEAD" 2>$null); if ($LASTEXITCODE -eq 0 -and $a) { $ahead = [int]"$a".Trim() } }',
+  'if ($dirty.Count -eq 0 -and $target -eq $cur) { [Console]::Error.WriteLine("Nothing to commit: working copy on $cur is already clean."); exit 1 }',
+  'if ($dirty.Count -eq 0 -and $targetExists -and $ahead -eq 0) { [Console]::Error.WriteLine("Nothing to merge: $cur has no uncommitted changes or new commits ahead of $target."); exit 1 }',
+  'if ($targetWt -and $target -ne $cur) {',
+  '  $twDirty = @(git -C $targetWt status --porcelain 2>$null | Where-Object { $_ })',
+  '  if ($twDirty.Count -gt 0) { [Console]::Error.WriteLine("Cannot merge into $target: its working copy ($targetWt) has uncommitted changes. Commit or stash them there first, then retry Handover."); exit 1 }',
+  '}',
+  'if ($isWt -ne "1" -and $target -ne $cur) {',
+  '  if (-not $targetExists) { git checkout -b $target 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $cur = $target; $targetExists = $true }',
+  '  elseif (-not $targetWt) { git checkout $target 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $cur = $target }',
+  '}',
+  '$committed = 0',
+  'if ($dirty.Count -gt 0) {',
+  '  if (-not $msg) { [Console]::Error.WriteLine("Commit message is required."); exit 1 }',
+  '  git add -A "--" . ":(exclude)$rev"; if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '  git reset -q "--" $rev *>$null',
+  '  git diff --cached --quiet; if ($LASTEXITCODE -ne 0) { git commit -m $msg 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $committed = 1 }',
+  '}',
+  '$srcSha = (git rev-parse HEAD).Trim(); if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '$mergedInto = ""; $mergedPath = $top',
+  'if ($target -eq $cur) { $mergedInto = "committed" }',
+  'elseif (-not $targetExists) { git branch $target $srcSha 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $mergedInto = "created"; $mergedPath = "" }',
+  'elseif ($targetWt) {',
+  '  git -C $targetWt merge --no-edit $cur 1>&2',
+  '  if ($LASTEXITCODE -ne 0) { git -C $targetWt merge --abort *>$null; [Console]::Error.WriteLine("Merge conflict merging $cur into $target ($targetWt). Aborted cleanly; your commit ($srcSha) is safely on $cur."); exit 1 }',
+  '  $mergedInto = "merged"; $mergedPath = $targetWt',
+  '} else {',
+  '  $tmpbase = Join-Path ([IO.Path]::GetTempPath()) ("cw-ho-" + [guid]::NewGuid().ToString("N"))',
+  '  [IO.Directory]::CreateDirectory($tmpbase) | Out-Null; $tmpwt = Join-Path $tmpbase "wt"',
+  '  try {',
+  '    git worktree add -q $tmpwt $target 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '    git -C $tmpwt merge --no-edit $cur 1>&2',
+  '    if ($LASTEXITCODE -ne 0) { git -C $tmpwt merge --abort *>$null; [Console]::Error.WriteLine("Merge conflict merging $cur into $target. Aborted cleanly; your commit ($srcSha) is safely on $cur."); exit 1 }',
+  '    $mergedInto = "merged"; $mergedPath = ""',
+  '  } finally { git worktree remove --force $tmpwt *>$null; Remove-Item -LiteralPath $tmpbase -Recurse -Force -ErrorAction SilentlyContinue }',
+  '}',
+  '$targetSha = (git rev-parse "refs/heads/$target").Trim()',
+  'Write-Output ("ACTION`t$mergedInto`nTARGET`t$target`nSRC_BRANCH`t$cur`nSRC_SHA`t$srcSha`nTARGET_SHA`t$targetSha`nCOMMITTED`t$committed`nPATH`t$mergedPath")',
+].join("\n");
+
+const WIN_HANDOVER_APPLY = [
+  'param($rev, $target)',
+  '$top = (git rev-parse --show-toplevel 2>$null); if ($LASTEXITCODE -ne 0 -or -not $top) { [Console]::Error.WriteLine("Not a git repository"); exit 1 }',
+  '$top = "$top".Trim(); Set-Location -LiteralPath $top',
+  'if (-not $target -or $target.StartsWith("-")) { [Console]::Error.WriteLine("Invalid branch name: $target"); exit 1 }',
+  'git check-ref-format --branch $target *>$null; if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine("Invalid branch name: $target"); exit 1 }',
+  '$cur = (git symbolic-ref --quiet --short HEAD 2>$null); $cur = if ($LASTEXITCODE -eq 0 -and $cur) { "$cur".Trim() } else { "" }',
+  '$targetWt = ""; $curWt = ""',
+  'foreach ($line in @(git worktree list --porcelain 2>$null)) {',
+  '  if ($line -like "worktree *") { $curWt = $line.Substring(9).Trim() }',
+  '  elseif ($line -eq "branch refs/heads/$target") { $targetWt = $curWt }',
+  '}',
+  'if (-not $targetWt) { [Console]::Error.WriteLine("Branch $target is not checked out in any worktree. Use Commit & merge to deliver into $target."); exit 1 }',
+  'if ([IO.Path]::GetFullPath($targetWt) -ieq [IO.Path]::GetFullPath($top)) { [Console]::Error.WriteLine("Changes are already in the working copy of $target ($top)."); exit 1 }',
+  '$idx = [IO.Path]::GetTempFileName(); $patch = [IO.Path]::GetTempFileName()',
+  'try {',
+  '  $real = (git rev-parse --path-format=absolute --git-path index 2>$null); $real = if ($real) { "$real".Trim() } else { "" }',
+  '  if ($real -and (Test-Path -LiteralPath $real -PathType Leaf)) { Copy-Item -LiteralPath $real -Destination $idx -Force } else { Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue }',
+  '  $env:GIT_INDEX_FILE = $idx',
+  '  git add -A "--" . ":(exclude)$rev" *>$null; if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '  git reset -q "--" $rev *>$null',
+  '  $tree = (git write-tree).Trim(); if ($LASTEXITCODE -ne 0 -or -not $tree) { exit 1 }',
+  '  Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue',
+  '  $base = (git merge-base $target HEAD 2>$null); if ($LASTEXITCODE -ne 0 -or -not $base) { $base = (git rev-parse HEAD).Trim() } else { $base = "$base".Trim() }',
+  '  git diff --binary "--output=$patch" $base $tree "--" . ":(exclude)$rev"; if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '  if ((Get-Item -LiteralPath $patch).Length -eq 0) { [Console]::Error.WriteLine("Nothing to apply: no differences from $target."); exit 1 }',
+  '  git -C $targetWt apply --check $patch 1>&2',
+  '  if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine("Cannot apply cleanly onto $target ($targetWt): target has conflicting edits or files. Use Commit & merge or resolve manually."); exit 1 }',
+  '  git -C $targetWt apply $patch 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '  $files = @(git diff --name-only $base $tree "--" . ":(exclude)$rev" 2>$null | Where-Object { $_ }).Count',
+  '  Write-Output ("ACTION`tapplied`nTARGET`t$target`nSRC_BRANCH`t$cur`nFILES`t$files`nPATH`t$targetWt")',
+  '} finally { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $idx,$patch -Force -ErrorAction SilentlyContinue }',
+].join("\n");
+
 export const HANDOVER_SCRIPTS = { inspect: INSPECT_HANDOVER, merge: HANDOVER_MERGE, apply: HANDOVER_APPLY };
 
 export function parseHandoverInspect(stdout) {
   const info = { repo: true, top: "", currentBranch: null, head: null, ahead: 0, branches: [], worktrees: {}, status: [] };
-  for (const line of (stdout ?? "").split("\n")) {
+  for (const line of linesOf(stdout)) {
     if (!line) continue;
     const [tag, ...rest] = line.split("\t");
     if (tag === "TOP") info.top = rest.join("\t").trim();
@@ -1473,8 +1798,7 @@ export function pickDefaultTarget(info, p = null) {
   const cur = info?.currentBranch ?? null;
   if (p?.sourceBranch && branches.includes(p.sourceBranch)) return p.sourceBranch;
   if (p?.sourceFolder) {
-    const norm = (s) => (s ?? "").replace(/\/+$/, "");
-    const found = Object.entries(info?.worktrees ?? {}).find(([, w]) => norm(w.path) === norm(p.sourceFolder));
+    const found = Object.entries(info?.worktrees ?? {}).find(([, w]) => normPath(w.path) === normPath(p.sourceFolder));
     if (found?.[0]) return found[0];
   }
   const other = branches.find((b) => b !== cur && !b.startsWith("cw/"));
@@ -1483,7 +1807,7 @@ export function pickDefaultTarget(info, p = null) {
 
 function parseKeyVal(stdout) {
   const out = {};
-  for (const line of (stdout ?? "").split("\n")) {
+  for (const line of linesOf(stdout)) {
     if (!line) continue;
     const i = line.indexOf("\t");
     if (i > 0) out[line.slice(0, i)] = line.slice(i + 1).trim();
@@ -1497,9 +1821,44 @@ export function askHandover(tab) {
 
 export async function inspectHandover(p) {
   if (!p?.folder) return { repo: false };
-  const r = await sh(p, INSPECT_HANDOVER, [REVIEW_DIR, p.baseHead ?? ""], 15000).catch(() => null);
-  if (!r || r.code !== 0) return { repo: false };
-  const info = parseHandoverInspect(r.stdout);
+  const inside = await gitExec(p, ["rev-parse", "--is-inside-work-tree"], 15000).catch(() => null);
+  if (!inside || inside.code !== 0) return { repo: false };
+  const [topR, curR, headR, brR, wtR] = await Promise.all([
+    gitExec(p, ["rev-parse", "--show-toplevel"], 15000).catch(() => null),
+    gitExec(p, ["symbolic-ref", "--quiet", "--short", "HEAD"], 15000).catch(() => null),
+    gitExec(p, ["rev-parse", "-q", "--verify", "HEAD"], 15000).catch(() => null),
+    gitExec(p, ["for-each-ref", "--format=%(refname:short)", "refs/heads"], 15000).catch(() => null),
+    gitExec(p, ["worktree", "list", "--porcelain"], 15000).catch(() => null),
+  ]);
+  const top = topR?.code === 0 ? topR.stdout.trim() : "";
+  const head = headR?.code === 0 ? headR.stdout.trim() || null : null;
+  const info = {
+    repo: true,
+    top,
+    currentBranch: curR?.code === 0 ? curR.stdout.trim() || null : null,
+    head,
+    ahead: 0,
+    branches: linesOf(brR?.stdout).map((l) => l.trim()).filter(Boolean),
+    worktrees: {},
+    status: [],
+  };
+  const wtEntries = [];
+  let wtPath = "";
+  for (const line of linesOf(wtR?.stdout)) {
+    if (line.startsWith("worktree ")) wtPath = line.slice(9).trim();
+    else if (line.startsWith("branch refs/heads/") && wtPath) wtEntries.push([line.slice("branch refs/heads/".length).trim(), wtPath]);
+  }
+  const [aheadR, statusR, ...wtDirty] = await Promise.all([
+    p.baseHead && head ? gitExec(p, ["rev-list", "--count", `${p.baseHead}..HEAD`], 15000).catch(() => null) : null,
+    top ? gitExec(p, ["-C", top, "status", "--porcelain", "--", ".", `:(exclude)${REVIEW_DIR}`], 15000).catch(() => null) : null,
+    ...wtEntries.map(([, path]) => gitExec(p, ["-C", path, "status", "--porcelain"], 15000).catch(() => null)),
+  ]);
+  if (aheadR?.code === 0) info.ahead = Number(aheadR.stdout.trim()) || 0;
+  if (statusR?.code === 0) info.status = linesOf(statusR.stdout).filter(Boolean);
+  wtEntries.forEach(([br, path], i) => {
+    const dirty = wtDirty[i]?.code === 0 ? linesOf(wtDirty[i].stdout).filter(Boolean).length : 0;
+    info.worktrees[br] = { dirty, path };
+  });
   info.defaultTarget = pickDefaultTarget(info, p);
   return info;
 }
@@ -1523,12 +1882,13 @@ export function handover(tab, { targetBranch, mode = "merge", message = "" } = {
     const msg = (message ?? "").trim() || (p.task ?? "").split("\n")[0].trim() || "Handover from coderwriter";
     update(tab, { auto: false, phase: "handing_over", pauseReason: null,
       note: mode === "apply" ? `Applying changes to ${target}…` : `Committing & merging into ${target}…` });
+    const win = pairIsWin(p);
     const r = mode === "apply"
-      ? await sh(p, HANDOVER_APPLY, [REVIEW_DIR, target], 120000)
-      : await sh(p, HANDOVER_MERGE, [REVIEW_DIR, target, msg, p.worktree ? "1" : "0"], 120000);
+      ? (win ? await ps(WIN_HANDOVER_APPLY, [REVIEW_DIR, target], { cwd: p.folder, timeout: 120000, ...where(p) }) : await sh(p, HANDOVER_APPLY, [REVIEW_DIR, target], 120000))
+      : (win ? await ps(WIN_HANDOVER_MERGE, [REVIEW_DIR, target, msg, p.worktree ? "1" : "0"], { cwd: p.folder, timeout: 120000, ...where(p) }) : await sh(p, HANDOVER_MERGE, [REVIEW_DIR, target, msg, p.worktree ? "1" : "0"], 120000));
     if (gen[tab] !== g) throw new Cancelled();
     if (r.code !== 0) {
-      const err = (r.stderr || r.stdout || "Handover failed").trim().split("\n").filter(Boolean).pop();
+      const err = linesOf((r.stderr || r.stdout || "Handover failed").trim()).filter(Boolean).pop();
       throw new Error(err || "Handover failed");
     }
     const kv = parseKeyVal(r.stdout);
@@ -1552,7 +1912,7 @@ export function handover(tab, { targetBranch, mode = "merge", message = "" } = {
       ...(mode !== "apply" ? [`- **Commit message:** ${msg}`] : []),
       "",
     ].join("\n");
-    await sh(p, 'mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1"', [HANDOVER, doc]).catch(() => null);
+    await writeRepoFile(p, HANDOVER, doc).catch(() => null);
     await syncGitHead(tab);
     update(tab, { phase: "handed_over", pauseReason: null, handover: { action, mode, target: kv.TARGET || target, sha: kv.TARGET_SHA || kv.SRC_SHA || null, path: kv.PATH || null, at: Date.now() }, note: summaryLine });
     notify({ title: "coderwriter: handed over", body: summaryLine, level: "success", action: { name: "tab.select", args: { id: tab } } });
@@ -1616,7 +1976,7 @@ export function nudgePlan(tab) {
 // A review's numbered findings, and which of them came back from the round before:
 // same words (Jaccard >= 0.6), or the same file named and much the same words (>= 0.45).
 export function findingsOf(text) {
-  return (text ?? "").split("\n").map((l) => /^\s*\d+[.)]\s+(.+)/.exec(l)?.[1]?.trim()).filter(Boolean);
+  return linesOf(text).map((l) => /^\s*\d+[.)]\s+(.+)/.exec(l)?.[1]?.trim()).filter(Boolean);
 }
 const STOP = new Set("the and for that this with from should into when then than are was were has have not but its it's use uses used also only just which there their them they will would could can".split(" "));
 function words(f) {
@@ -1665,9 +2025,16 @@ async function runTests(tab, round) {
   update(tab, { tests: { state: "running", round, cmd, file }, note: `Round ${round}: running tests` });
   let code = 1, crashed = null;
   try {
-    const r = await exec("sh", ["-c", 'mkdir -p "$1" && sh -c "$3" > "$2" 2>&1 </dev/null', "sh", REVIEW_DIR, file, cmd],
-      { cwd: p.folder, timeout: 600000, ...where(p) });
-    code = r.code;
+    if (pairIsWin(p)) {
+      const r = await exec("cmd", ["/d", "/c", cmd], { cwd: p.folder, timeout: 600000, ...where(p) });
+      code = r.code;
+      const out = (r.stdout ?? "") + (r.stderr ? ((r.stdout && !r.stdout.endsWith("\n") ? "\n" : "") + r.stderr) : "");
+      await writeRepoFile(p, file, out).catch(() => null);
+    } else {
+      const r = await exec("sh", ["-c", 'mkdir -p "$1" && sh -c "$3" > "$2" 2>&1 </dev/null', "sh", REVIEW_DIR, file, cmd],
+        { cwd: p.folder, timeout: 600000, ...where(p) });
+      code = r.code;
+    }
   } catch (e) { crashed = String(e.message ?? e); }
   const pass = code === 0 && !crashed;
   update(tab, { tests: { state: pass ? "pass" : "fail", round, cmd, file, code, error: crashed, at: Date.now() } });
@@ -1695,11 +2062,26 @@ const SNAP = 'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 3; ' +
   'parent=$(git rev-parse -q --verify HEAD); ' +
   'c=$(git -c user.name=coderwriter -c user.email=coderwriter@localhost commit-tree "$tree" ${parent:+-p "$parent"} -m "$2") || exit 1; ' +
   'git update-ref "$1" "$c" && echo "$c"';
+const WIN_SNAP = 'param($ref,$msg) git rev-parse --is-inside-work-tree *>$null; if($LASTEXITCODE -ne 0){exit 3}; ' +
+  '$idx=[IO.Path]::GetTempFileName(); try { ' +
+  '$real=(git rev-parse --path-format=absolute --git-path index 2>$null); $real=if($real){"$real".Trim()}else{""}; ' +
+  'if($real -and (Test-Path -LiteralPath $real -PathType Leaf)){ Copy-Item -LiteralPath $real -Destination $idx -Force } else { Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue }; ' +
+  '$env:GIT_INDEX_FILE=$idx; git add -A ":/" *>$null; if($LASTEXITCODE -ne 0){exit 1}; ' +
+  '$tree=(git write-tree).Trim(); if($LASTEXITCODE -ne 0 -or -not $tree){exit 1}; ' +
+  'Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue; ' +
+  '$parent=(git rev-parse -q --verify HEAD 2>$null); $parent=if($LASTEXITCODE -eq 0 -and $parent){"$parent".Trim()}else{""}; ' +
+  '$ct=@("-c","user.name=coderwriter","-c","user.email=coderwriter@localhost","commit-tree",$tree); if($parent){$ct+=@("-p",$parent)}; $ct+=@("-m",$msg); ' +
+  '$c=(& git @ct).Trim(); if($LASTEXITCODE -ne 0 -or -not $c){exit 1}; ' +
+  'git update-ref $ref $c; if($LASTEXITCODE -ne 0){exit 1}; Write-Output $c ' +
+  '} finally { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue }';
 const refBase = (p) => `refs/coderwriter/${p.tab.replace(/[^\w-]/g, "-")}`;
 
 async function snapshot(p, name, message) {
   try {
-    const r = await exec("sh", ["-c", SNAP, "sh", `${refBase(p)}/${name}`, message], { cwd: p.folder, timeout: 120000, ...where(p) });
+    const opts = { cwd: p.folder, timeout: 120000, ...where(p) };
+    const r = pairIsWin(p)
+      ? await ps(WIN_SNAP, [`${refBase(p)}/${name}`, message], opts)
+      : await exec("sh", ["-c", SNAP, "sh", `${refBase(p)}/${name}`, message], opts);
     return r.code === 0 ? r.stdout.trim() || null : null;
   } catch { return null; }
 }
@@ -1713,15 +2095,24 @@ async function checkpoint(tab, round) {
 // Put the files back as they were in a checkpoint (or any snapshot sha). What is there
 // now is kept first as "before-restore", so the restore itself can be undone.
 // Always excludes .coderwriter/ so reviews, plans and reports are preserved.
+// Avoid GNU-only `xargs -r` so older macOS BSD xargs works too (`rm -f --` exits 0 with no args).
 const RESTORE = 'top=$(git rev-parse --show-toplevel) && cd "$top" || exit 1; ' +
-  'git diff --name-only -z --diff-filter=A "$1" "$2" -- . ":(exclude)$3" | xargs -0 -r rm -f -- ; ' +
+  'git diff --name-only -z --diff-filter=A "$1" "$2" -- . ":(exclude)$3" | xargs -0 rm -f -- ; ' +
   'git restore --source="$1" --worktree -- . ":(exclude)$3"';
+const WIN_RESTORE = 'param($sha,$undo,$rev) $top=(git rev-parse --show-toplevel 2>$null); if($LASTEXITCODE -ne 0 -or -not $top){exit 1}; ' +
+  'Set-Location -LiteralPath "$top".Trim(); ' +
+  '$raw=(git diff --name-only -z --diff-filter=A $sha $undo "--" . ":(exclude)$rev" | Out-String).TrimEnd("`r","`n"); ' +
+  'foreach($f in ($raw -split "`0")){ if($f){ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }; ' +
+  'git restore "--source=$sha" --worktree "--" . ":(exclude)$rev"; exit $LASTEXITCODE';
 async function restoreTo(tab, sha, label) {
   const p = pair(tab);
   const undo = await snapshot(p, "before-restore", `coderwriter: before restoring ${label}`);
   if (!undo) throw new Error("Could not save the current files first, so nothing was restored");
-  const r = await exec("sh", ["-c", RESTORE, "sh", sha, undo, REVIEW_DIR], { cwd: p.folder, timeout: 120000, ...where(p) });
-  if (r.code !== 0) throw new Error(`Restore failed: ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
+  const opts = { cwd: p.folder, timeout: 120000, ...where(p) };
+  const r = pairIsWin(p)
+    ? await ps(WIN_RESTORE, [sha, undo, REVIEW_DIR], opts)
+    : await exec("sh", ["-c", RESTORE, "sh", sha, undo, REVIEW_DIR], opts);
+  if (r.code !== 0) throw new Error(`Restore failed: ${linesOf((r.stderr || r.stdout).trim()).pop()}`);
   update(tab, { undo: { sha: undo, round: p.round ?? 0, verdict: p.verdict ?? null } });
   return undo;
 }
@@ -1940,8 +2331,17 @@ function newTabId() {
 
 // Keep the reviews out of git status (and out of the reviewer's diff).
 async function excludeReviews(folder, machine) {
+  const opts = { cwd: folder, ...(machine ? { on: machine } : {}) };
+  if (isWin(machine, folder)) {
+    const p = await exec("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], { ...opts, timeout: 10000 }).catch(() => null);
+    if (!p || p.code !== 0 || !p.stdout.trim()) return;
+    const f = p.stdout.trim();
+    await ps('param($f,$entry) $d=[IO.Path]::GetDirectoryName($f); if($d){[IO.Directory]::CreateDirectory($d)|Out-Null}; $lines=if(Test-Path -LiteralPath $f -PathType Leaf){Get-Content -LiteralPath $f -ErrorAction SilentlyContinue}else{@()}; if(-not ($lines -contains $entry)){ [IO.File]::AppendAllText($f, "$entry`n", [Text.UTF8Encoding]::new($false)) }',
+      [f, `${REVIEW_DIR}/`], { ...opts, timeout: 10000 }).catch(() => null);
+    return;
+  }
   const script = `f="$(git rev-parse --git-path info/exclude 2>/dev/null)" || exit 0; mkdir -p "$(dirname "$f")"; grep -qxF '${REVIEW_DIR}/' "$f" 2>/dev/null || echo '${REVIEW_DIR}/' >> "$f"`;
-  await exec("sh", ["-c", script], { cwd: folder, ...(machine ? { on: machine } : {}) }).catch(() => null);
+  await exec("sh", ["-c", script], opts).catch(() => null);
 }
 
 // ---- worktrees -------------------------------------------------------------------
@@ -1954,25 +2354,35 @@ const ADD_WORKTREE = 'dir="$1"; case "$dir" in "~") dir="$HOME" ;; "~/"*) dir="$
   'top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "not a git repository" >&2; exit 3; }; ' +
   'orig=$(git -C "$top" symbolic-ref --quiet --short HEAD 2>/dev/null || true); ' +
   'path="$dir/$(basename "$top")/$2"; git -C "$top" worktree add -q -b "$3" "$path" HEAD >&2 || exit 1; printf "%s\\n%s" "$orig" "$path"';
+const WIN_ADD_WORKTREE = 'param($dir,$slug,$branch) ' +
+  '$dir=$dir -replace "\\\\","/"; if($dir -eq "~"){$dir=$HOME} elseif($dir -like "~/*"){$dir=($HOME -replace "\\\\","/").TrimEnd("/") + $dir.Substring(1)}; ' +
+  '$top=(git rev-parse --show-toplevel 2>$null); if($LASTEXITCODE -ne 0 -or -not $top){[Console]::Error.WriteLine("not a git repository"); exit 3}; $top="$top".Trim(); ' +
+  '$orig=(git -C $top symbolic-ref --quiet --short HEAD 2>$null); $orig=if($LASTEXITCODE -eq 0 -and $orig){"$orig".Trim()}else{""}; ' +
+  '$name=Split-Path -Leaf $top; $path="$($dir.TrimEnd(\'/\'))/$name/$slug"; ' +
+  'git -C $top worktree add -q -b $branch $path HEAD 1>&2; if($LASTEXITCODE -ne 0){exit 1}; Write-Output "$orig`n$path"';
 export async function makeWorktree(folder, machine, task) {
   let dir = "~/.herdr/worktrees";
   try { dir = JSON.parse((await readTextFile(`${appHome()}/settings.json`)) ?? "{}")?.worktrees?.directory || dir; } catch { /* default */ }
   const words = (task ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).slice(0, 4).join("-") || "work";
   const branch = `cw/${words}-${Math.random().toString(16).slice(2, 6)}`;
-  const r = await exec("sh", ["-c", ADD_WORKTREE, "sh", dir, branch.replace(/\//g, "-"), branch], { cwd: folder, timeout: 600000, ...(machine ? { on: machine } : {}) });
-  if (r.code !== 0) throw new Error(`Could not make a worktree: ${(r.stderr || r.stdout || "").trim().split("\n").pop()}`);
-  const nl = r.stdout.indexOf("\n");
-  const orig = (nl >= 0 ? r.stdout.slice(0, nl) : "").trim() || null;
-  const path = (nl >= 0 ? r.stdout.slice(nl + 1) : r.stdout).trim();
+  const opts = { cwd: folder, timeout: 600000, ...(machine ? { on: machine } : {}) };
+  const r = isWin(machine, folder)
+    ? await ps(WIN_ADD_WORKTREE, [dir, branch.replace(/\//g, "-"), branch], opts)
+    : await exec("sh", ["-c", ADD_WORKTREE, "sh", dir, branch.replace(/\//g, "-"), branch], opts);
+  if (r.code !== 0) throw new Error(`Could not make a worktree: ${linesOf((r.stderr || r.stdout || "").trim()).pop()}`);
+  const [origLine = "", pathLine = ""] = linesOf(r.stdout);
+  const orig = origLine.trim() || null;
+  const path = (pathLine || origLine).trim();
   return { path, branch, sourceBranch: orig };
 }
 // What the dialog shows about a folder: a git repo or not, its branch, uncommitted files.
 export async function gitState(folder, machine) {
-  const r = await exec("sh", ["-c", 'git rev-parse --abbrev-ref HEAD 2>/dev/null || exit 3; git status --porcelain 2>/dev/null | wc -l'],
-    { cwd: folder, timeout: 10000, ...(machine ? { on: machine } : {}) }).catch(() => null);
-  if (!r || r.code !== 0) return { repo: false, branch: null, dirty: 0 };
-  const [branch, n] = r.stdout.trim().split("\n");
-  return { repo: true, branch, dirty: Number(n) || 0 };
+  const opts = { cwd: folder, timeout: 10000, ...(machine ? { on: machine } : {}) };
+  const br = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], opts).catch(() => null);
+  if (!br || br.code !== 0) return { repo: false, branch: null, dirty: 0 };
+  const st = await exec("git", ["status", "--porcelain"], opts).catch(() => null);
+  const dirty = st?.code === 0 ? linesOf(st.stdout).filter(Boolean).length : 0;
+  return { repo: true, branch: br.stdout.trim(), dirty };
 }
 
 // No space open: make one in `folder` and wait for it to show up.
@@ -2017,8 +2427,12 @@ async function launchRole({ spaceId, rawTab, machine, folder, role, agent, inTab
   const args = ["run", "--bg", "--keep", "--json", "--no-parent", "--cwd", folder];
   if (machine) args.push("--on", machine);
   if (inTab) args.push("--label", `herdr.space=${spaceId}`, "--label", `herdr.tab=${rawTab}`);
-  args.push("--label", `coderwriter.role=${role}`, "--label", `coderwriter.pair=${rawTab}`, "--", ...withShellPath([...launchArgv(agent, role, { oneShot }),
-    ...charterArgs(agent.key, role, { team, agyPmAgent })]));
+  const win = isWin(machine, folder);
+  const argv = withShellPath(
+    launchArgv(agent, role, { oneShot, extra: charterArgs(agent.key, role, { team, agyPmAgent }), win }),
+    { machine, folder },
+  );
+  args.push("--label", `coderwriter.role=${role}`, "--label", `coderwriter.pair=${rawTab}`, "--", ...argv);
   const r = await hcJson(args);
   if (!r.address) throw new Error(`Could not start the ${role} (${agent.name})`);
   return r.address;
@@ -2033,7 +2447,7 @@ export async function start({ space, folder, sourceFolder = null, task, constrai
   folder = folder || space.folder || home();
   sourceFolder = sourceFolder || folder;
   await excludeReviews(folder, machine);
-  const agyPmAgent = team && pm?.key === "antigravity" ? await ensureAgyPmAgent(machine) : false;
+  const agyPmAgent = team && pm?.key === "antigravity" ? await ensureAgyPmAgent(machine, folder) : false;
   // inTab: labelled into the new tab, which the app lays out side by side; a team's other
   // agents start without a pane and arrangeTeam() places them.
   const launch = (role, agent, inTab = true) => launchRole({ spaceId: strip(space.id), rawTab: raw, machine, folder, role, agent, inTab, team, oneShot, agyPmAgent });
@@ -2053,7 +2467,7 @@ export async function start({ space, folder, sourceFolder = null, task, constrai
   });
   // Clear stale top-level round files from earlier pairs in the same folder so Reviews and
   // repeat detection start clean (leaves custom subdirs/files inside .coderwriter/ alone).
-  await sh(pair(tab), 'rm -rf "$1"/review-*.md "$1"/tests-*.txt "$1"/round-* "$1"/handover.md "$1"/commit.md 2>/dev/null || true', [REVIEW_DIR]).catch(() => null);
+  await cleanRoundFiles(pair(tab)).catch(() => null);
   // Round 0: the files and HEAD before the writer touches them (no-op outside a git repo).
   const headInfo = await gitHeadInfo(pair(tab));
   if (headInfo) update(tab, { baseHead: headInfo.head, baseBranch: headInfo.branch, ...(!worktree?.sourceBranch && headInfo.branch && headInfo.branch !== "HEAD" ? { sourceBranch: headInfo.branch } : {}) });
@@ -2070,7 +2484,7 @@ export async function start({ space, folder, sourceFolder = null, task, constrai
   await job(tab, async (g) => {
     if (pmT) {
       // A plan from an earlier team in this folder must not pass for the new one.
-      await sh(pair(tab), 'rm -f "$1" "$2" "$3"', [PLAN, REPORT, PROGRESS]).catch(() => null);
+      await removeRepoFiles(pair(tab), [PLAN, REPORT, PROGRESS]).catch(() => null);
       update(tab, { phase: "planning", note: task ? "The PM is planning" : "Give the PM your task in its pane" });
       await say(tab, g, pmT, "pm", pmBrief(task, constraints));
       await waitPlan(tab, g, null);
@@ -2124,7 +2538,9 @@ export function prune() {
   // The pair's round snapshots go with it.
   for (const [tab, p] of Object.entries(all)) {
     if (keep[tab] || !p.folder || !p.tab) continue;
-    exec("sh", ["-c", 'git for-each-ref --format="delete %(refname)" "$1/" | git update-ref --stdin', "sh", refBase(p)],
-      { cwd: p.folder, ...where(p) }).catch(() => null);
+    gitExec(p, ["for-each-ref", "--format=%(refname)", `${refBase(p)}/`]).then((r) => {
+      if (r.code !== 0) return;
+      for (const ref of linesOf(r.stdout).filter(Boolean)) gitExec(p, ["update-ref", "-d", ref]).catch(() => null);
+    }).catch(() => null);
   }
 }

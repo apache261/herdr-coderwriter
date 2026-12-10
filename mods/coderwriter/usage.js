@@ -3,7 +3,7 @@
 // panel read one scan. The bar polls; the panel can ask for a fresh one.
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, spaces, panes, focused, exec, readTextFile, appHome, home, shared, setShared, run, layout } from "herdr";
+import { theme, spaces, panes, focused, readTextFile, appHome, home, shared, setShared, run, layout } from "herdr";
 import * as P from "./pair.js";
 import { known } from "./agents.js";
 
@@ -41,8 +41,8 @@ export async function refreshUsage(force = false) {
     // Codex's live limits (what /status shows) cost a codex start: at most every 2 minutes.
     const prevLive = last?.limits?.codex?.source === "live" ? last.limits.codex : null;
     const live = force || !prevLive || Date.now() - (prevLive.at ?? 0) > 120000;
-    const r = await exec("python3", ["-c", code, folder ?? "", String(since || 0), live ? "live" : ""], { timeout: 30000, ...(on ? { on } : {}) });
-    if (r.code !== 0) throw new Error((r.stderr || "usage scan failed").trim().split("\n").pop());
+    const r = await P.execPython(["-c", code, folder ?? "", String(since || 0), live ? "live" : ""], { timeout: 30000, ...(on ? { on } : {}) });
+    if (r.code !== 0) throw new Error((r.stderr || "usage scan failed").trim().split(/\r?\n/).pop());
     const data = JSON.parse(r.stdout);
     // A log snapshot never replaces a newer live reading.
     const got = data.limits?.codex;

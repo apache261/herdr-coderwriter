@@ -4,17 +4,12 @@
 // report, and the PM's plan and report.
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, TextView } from "gpui-base";
-import { theme, spaces, panes, focused, exec, readTextFile, home } from "herdr";
+import { theme, spaces, panes, focused, readTextFile, home } from "herdr";
 import * as P from "./pair.js";
 
 const I = (name) => `mods/coderwriter/icons/${name}.svg`;
-
-function tilde(path) {
-  if (!path) return "";
-  const h = home();
-  return path === h ? "~" : path.startsWith(h + "/") ? "~" + path.slice(h.length) : path;
-}
-const join = (folder, rel) => (folder.endsWith("/") ? folder + rel : `${folder}/${rel}`);
+const tilde = (path) => P.tildePath(path, home());
+const join = P.joinPath;
 
 function verdictOf(text) {
   const m = /VERDICT:\s*(APPROVED|CHANGES[_ ]REQUESTED)/i.exec(text ?? "");
@@ -55,8 +50,8 @@ export class Reviews {
     cx.spawn(async (cx) => {
       try {
         const opts = on ? { on } : {};
-        const r = await exec("sh", ["-c", `ls -1 ${P.REVIEW_DIR} 2>/dev/null`], { cwd: folder, timeout: 5000, ...opts });
-        const nums = (r.stdout ?? "").split("\n").map((l) => /^review-(\d+)\.md$/.exec(l.trim())?.[1]).filter(Boolean).map(Number).sort((a, b) => a - b);
+        const entries = await P.listDir(join(folder, P.REVIEW_DIR), on);
+        const nums = entries.map((l) => /^review-(\d+)\.md$/.exec(l)?.[1]).filter(Boolean).map(Number).sort((a, b) => a - b);
         const rounds = [];
         for (const n of nums) {
           let text = null;
@@ -65,7 +60,7 @@ export class Reviews {
         }
         if (this.key === key) {
           this.rounds = rounds;
-          this.names = new Set((r.stdout ?? "").split("\n").map((l) => l.trim()).filter(Boolean));
+          this.names = new Set(entries);
           if (!rounds.length && this.view === "summary" && this.names.has("plan.md")) this.view = "plan"; // a team before its first round
           if (this.view !== "summary") await this.loadView(folder, opts);
         }

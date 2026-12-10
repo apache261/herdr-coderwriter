@@ -94,6 +94,24 @@ class Relay(http.server.BaseHTTPRequestHandler):
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
 server.daemon_threads = True
+if len(sys.argv) >= 3 and sys.argv[2] == "--run":
+    import os, shutil, subprocess, threading
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cfg = json.loads(os.environ.pop("_CW_RUN", "{}"))
+    if cfg.get("mode") == "file":
+        try:
+            with open(cfg["file"], "r", encoding="utf-8") as f:
+                os.environ[cfg["name"]] = f.read().strip()
+        except OSError:
+            sys.stderr.write("coderwriter: no saved API key (%s)\n" % cfg.get("file", ""))
+    elif cfg.get("mode") == "env" and cfg.get("name") and not os.environ.get(cfg["name"]):
+        sys.stderr.write("coderwriter: %s is not set\n" % cfg["name"])
+    argv = list(cfg.get("argv") or [])
+    if argv:
+        exe = shutil.which(argv[0]) or argv[0]
+        argv[0] = exe
+    argv += ["-c", '%s="http://127.0.0.1:%d"' % (cfg["conf"], server.server_address[1])]
+    sys.exit(subprocess.run(argv).returncode)
 with open(sys.argv[2], "w") as f:
     f.write(str(server.server_address[1]))
 server.serve_forever()
