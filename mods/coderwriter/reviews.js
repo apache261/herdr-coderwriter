@@ -258,7 +258,7 @@ export class Reviews {
     const otherText = other === undefined ? "Loading…" : other === null ? `Not written yet (${this.fileFor(view, current?.n ?? 0)}).`
       : view === "tests" ? "```text\n" + other.trimEnd() + "\n```" : other;
 
-    const sevColor = { blocker: t.blocked, important: t.working, question: t.accent, nit: t.dim };
+    const sevColor = { critical: t.blocked, blocker: t.blocked, important: t.working, question: t.accent, nit: t.dim };
     const commentsBody = () => {
       if (!comments.length) {
         return v_flex().gap(8).px(12).py(14)

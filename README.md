@@ -47,11 +47,13 @@ Built for reviewing fellow developers' code without spinning up a writer agent:
 - **Manual or Auto GitHub push (never merges to main)**: choose **Manual push** (check/uncheck
   individual inline comments, pick `Comment` / `Request changes` / `Approve`, and click **Push to
   GH**) or **Auto-push** (publishes the consolidated review + inline diff comments automatically
-  when a round finishes). Reviews address the PR author (`@author`) in a natural, technical tone
-  with one-click GitHub `suggestion` blocks where verified. Optional **Auto-approve on pass**
-  submits `APPROVE` only when all checks are complete and pass—incomplete or failing reviews can
-  never approve, and `coderwriter` **never merges to main**. **Re-review PR** fetches new commits
-  for incremental review (`lastReviewedSha..newHeadSha`), and **Copy MD** copies clean Markdown.
+  when a round finishes). Reviews address the PR author (`@author`) in a short, natural
+  first-person tone with `[Critical]` / `[Important]` / `[Question]` / `[Nit]` severity labels,
+  sandwich framing, and a **Suggest fixes** toggle for one-click GitHub `suggestion` code blocks.
+  Optional **Auto-approve on pass** submits `APPROVE` only when all checks are complete and
+  pass—incomplete or failing reviews can never approve, and `coderwriter` **never merges to main**.
+  **Re-review PR** fetches new commits for incremental review (`lastReviewedSha..newHeadSha`), and
+  **Copy MD** copies clean Markdown.
 
 ## Pair
 

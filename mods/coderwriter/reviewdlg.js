@@ -174,6 +174,7 @@ export class NewReview {
         security: Boolean(pr.reviewSecurity),
         ponytail: Boolean(pr.reviewPonytail),
         cloudflare: Boolean(pr.reviewCloudflare),
+        suggestFixes: pr.reviewSuggestFixes !== false,
         qualityFocus: this.qualityInput.value().trim(),
         securityFocus: this.securityInput.value().trim(),
       },
@@ -324,6 +325,9 @@ export class NewReview {
             .child(chipToggle(t, "nr-chk-s", "shield", "Security", Boolean(pr.reviewSecurity),
               (_e, cx) => { P.setPrefs({ reviewSecurity: !pr.reviewSecurity }); cx.notify(); },
               { tip: "Built-in security review: injection, auth/RBAC, XSS/SSRF, secrets, PII" }))
+            .child(chipToggle(t, "nr-chk-fix", "pen", "Suggest fixes", pr.reviewSuggestFixes !== false,
+              (_e, cx) => { P.setPrefs({ reviewSuggestFixes: pr.reviewSuggestFixes === false }); cx.notify(); },
+              { tip: "Include short one-click GitHub ```suggestion code fixes in comments (off = plain feedback only)" }))
             .child(div().flex_1())
             .child(div().text_size(10.8).text_color(t.dim).child("Additional:"))
             .child(chipToggle(t, "nr-sk-pt", "glasses", "Ponytail", Boolean(pr.reviewPonytail),
@@ -398,6 +402,7 @@ export class ReviewFocus {
     this.security = c.security ?? true;
     this.ponytail = Boolean(c.ponytail);
     this.cloudflare = Boolean(c.cloudflare);
+    this.suggestFixes = c.suggestFixes !== false;
     this.qualityInput = InputState.new({ placeholder: "Custom quality check for this round…" });
     this.qualityInput.set_value(c.qualityFocus ?? "");
     this.qualityInput.on("change", (_e, cx) => cx.notify());
@@ -417,6 +422,7 @@ export class ReviewFocus {
       security: this.security,
       ponytail: this.ponytail,
       cloudflare: this.cloudflare,
+      suggestFixes: this.suggestFixes,
       qualityFocus: this.qualityInput.value().trim(),
       securityFocus: this.securityInput.value().trim(),
     };
@@ -440,6 +446,8 @@ export class ReviewFocus {
         .child(h_flex().flex_wrap().gap(6).items_center()
           .child(chipToggle(t, "rf-q", "search", "Quality", this.quality, (_e, cx) => { this.quality = !this.quality; cx.notify(); }))
           .child(chipToggle(t, "rf-s", "shield", "Security", this.security, (_e, cx) => { this.security = !this.security; cx.notify(); }))
+          .child(chipToggle(t, "rf-fix", "pen", "Suggest fixes", this.suggestFixes, (_e, cx) => { this.suggestFixes = !this.suggestFixes; cx.notify(); },
+            { tip: "Include short one-click GitHub ```suggestion code fixes in comments" }))
           .child(div().flex_1())
           .child(div().text_size(10.8).text_color(t.dim).child("Additional:"))
           .child(chipToggle(t, "rf-pt", "glasses", "Ponytail", this.ponytail, (_e, cx) => { this.ponytail = !this.ponytail; if (this.ponytail) this.quality = true; cx.notify(); },

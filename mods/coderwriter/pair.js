@@ -154,7 +154,7 @@ export function prefs() {
     tester: "claude", pm: "claude", docs: "claude", docsOn: true, worktree: true, turnLimit: 30,
     reviewDual: true, reviewQuality: true, reviewSecurity: true, reviewPonytail: false, reviewCloudflare: false,
     reviewQualityFocus: "", reviewSecurityFocus: "", reviewWorktree: true,
-    reviewGhPush: "manual", reviewAutoApprove: false,
+    reviewGhPush: "manual", reviewAutoApprove: false, reviewSuggestFixes: true,
     ...raw, ...(raw.autoDefault ? {} : { auto: true }),
   };
   p.flags = { claude: "", codex: "", gemini: "", antigravity: "", ...(p.flags ?? {}) };
@@ -2623,19 +2623,25 @@ function prDiffScope(p, incremental = null) {
 export function prCheckBrief(p, round, kind, file, found, checks, incremental = null) {
   const qFocus = (checks.qualityFocus ?? "").trim();
   const sFocus = (checks.securityFocus ?? "").trim();
+  const suggestFixes = checks.suggestFixes !== false;
   const scope = prDiffScope(p, incremental);
   const author = p.reviewTarget?.pr?.author?.login ? `@${p.reviewTarget.pr.author.login}` : "the author";
   const t = p.tests;
   const testsNote = t?.round === round
     ? (t.state === "pass" ? ` The test command (\`${t.cmd}\`) passed.` : ` The test command (\`${t.cmd}\`) failed (output in ${t.file}); factor that into your review.`)
     : "";
+  const suggestRule = suggestFixes
+    ? ` Suggest fixes (ON): whenever there's a clean, verified fix on the diff lines, drop in a short GitHub suggested-change block (\`\`\`suggestion\\n...\\n\`\`\`) with the exact replacement lines for the cited line or range so ${author} can commit it in one click — only when you've verified syntax and surrounding code.`
+    : ` Suggest fixes (OFF): do NOT include \`\`\`suggestion code blocks; just point out the issue and suggest the fix briefly in plain words.`;
   const format = ` Verify every finding against the actual code in this repo (check callers, types, and existing tests — no guesswork or unverified nits).` +
-    ` Keep the review focused and uncomplicated: report only issues worth discussing with ${author}; skip trivial style nits unless explicitly asked.` +
-    ` Voice: write like an experienced, approachable senior engineer reviewing a teammate's PR — human-like, direct, respectful, and deeply technical (explain the concrete failure path, invariant, or impact concisely; avoid robotic templates or lecturing).` +
-    ` Code suggestions: whenever a finding has a concrete, self-contained fix on the modified diff lines, include a GitHub suggested-change block (\`\`\`suggestion\\n...\\n\`\`\`) containing the exact replacement lines for the cited line or line range so ${author} can apply it with one click — only when verified against surrounding code and syntactically valid.` +
+    ` Voice & style: write like a real, outgoing American senior engineer reviewing a teammate's PR — warm, approachable, conversational, and technically sharp, never robotic or stiff.` +
+    ` Speak naturally in the first person ("I scanned through this...", "I think...", "I caught...", "Nice job on...", "Quick catch here..."). Avoid AI clichés ("delve", "robust", "comprehensive", "it is worth noting") and never write long essays.` +
+    ` Keep every inline comment SHORT and punchy (1–3 crisp sentences max): state what's off, why it matters, and the fix — skip filler and skip trivial style nits unless asked.` +
+    ` Use a light feedback-sandwich tone where it fits naturally (quick genuine nod to what looks good → short, clear catches → upbeat wrap-up).` +
+    suggestRule +
     ` Write your review to ${file}:` +
-    ` first line exactly "VERDICT: PASS" (complete and ready to approve, or only minor non-blocking nits/questions) or "VERDICT: FAIL" (has blocking or important issues to fix before merge);` +
-    ` then a brief 1-2 sentence human-like summary of the review, followed by numbered findings, most important first, each starting with [Blocker], [Important], [Question], or [Nit] and the exact \`path/to/file:line\` or \`path/to/file:start-end\` on the NEW (right-hand) side of the diff (or \`commit <sha>\`), followed by " — " and the conversational technical comment (with optional \`\`\`suggestion block).` +
+    ` first line exactly "VERDICT: PASS" (complete and ready to approve, or only minor non-blocking nits/questions) or "VERDICT: FAIL" (has critical or important issues to fix before merge);` +
+    ` then a brief 1–2 sentence human-like summary (sandwich style if applicable), followed by numbered findings, most important first, each starting with a severity label [Critical], [Important], [Question], or [Nit] and the exact \`path/to/file:line\` or \`path/to/file:start-end\` on the NEW (right-hand) side of the diff (or \`commit <sha>\`), followed by " — " and your short first-person comment.` +
     ` Do not edit project files, push commits, or merge the PR.` + FINISH + ` Then stop.`;
 
   if (kind === "security") {
@@ -2675,7 +2681,8 @@ export function consolidateReviewDecision(round, p, results, combinedText = "") 
   const r2State = p?.dual ? summarizeWhoState(results, "r2") : null;
   const comments = combinedText ? extractReviewComments(combinedText) : [];
   const counts = {
-    blocker: comments.filter((c) => c.severity === "blocker").length,
+    critical: comments.filter((c) => c.severity === "critical" || c.severity === "blocker").length,
+    blocker: comments.filter((c) => c.severity === "critical" || c.severity === "blocker").length,
     important: comments.filter((c) => c.severity === "important").length,
     question: comments.filter((c) => c.severity === "question").length,
     nit: comments.filter((c) => c.severity === "nit").length,
@@ -2683,7 +2690,7 @@ export function consolidateReviewDecision(round, p, results, combinedText = "") 
     consensus: comments.filter((c) => c.both).length,
     suggestions: comments.filter((c) => c.hasSuggestion).length,
   };
-  const anyFail = testsFailed || results.some((r) => r.state === "fail") || counts.blocker > 0 || counts.important > 0;
+  const anyFail = testsFailed || results.some((r) => r.state === "fail") || counts.critical > 0 || counts.important > 0;
   const status = !complete ? "incomplete" : anyFail ? "fail" : "pass";
   const passed = status === "pass";
   const canApprove = complete && passed;
@@ -2701,7 +2708,7 @@ export function consolidateReviewDecision(round, p, results, combinedText = "") 
 
   const recommendedEvent = canApprove ? "APPROVE" : status === "fail" ? "REQUEST_CHANGES" : "COMMENT";
   const issueBits = [
-    ...(counts.blocker ? [`${counts.blocker} blocker${counts.blocker === 1 ? "" : "s"}`] : []),
+    ...(counts.critical ? [`${counts.critical} critical`] : []),
     ...(counts.important ? [`${counts.important} important`] : []),
     ...(counts.question ? [`${counts.question} question${counts.question === 1 ? "" : "s"}`] : []),
     ...(counts.nit ? [`${counts.nit} nit${counts.nit === 1 ? "" : "s"}`] : []),
@@ -2741,6 +2748,7 @@ export function combineReviewRound(round, p, results, checks = {}, incremental =
     ...(checks.securityFocus?.trim() ? [`Security focus: ${short(checks.securityFocus.trim(), 80)}`] : []),
     ...(checks.ponytail ? ["+Ponytail"] : []),
     ...(checks.cloudflare ? ["+Cloudflare"] : []),
+    ...(checks.suggestFixes === false ? ["No code suggestions"] : ["Suggest fixes"]),
     ...(incremental ? [`Incremental ${shortSha(incremental.fromSha)}..${shortSha(incremental.toSha)}`] : []),
   ];
 
@@ -2786,7 +2794,7 @@ export function combineReviewRound(round, p, results, checks = {}, incremental =
     "",
     `- **Status:** ${decision.status === "pass" ? "PASS (ready to approve)" : decision.status === "fail" ? "FAIL (changes requested)" : "INCOMPLETE (do not approve)"}`,
     ...(decision.agreement ? [`- **Dual consolidation:** ${decision.agreement}`] : []),
-    `- **Findings:** ${decision.counts.total} total (${decision.counts.blocker} blocker, ${decision.counts.important} important, ${decision.counts.question} question, ${decision.counts.nit} nit${decision.dual && decision.counts.consensus ? `, ${decision.counts.consensus} consensus` : ""}${decision.counts.suggestions ? `, ${decision.counts.suggestions} with code suggestions` : ""})`,
+    `- **Findings:** ${decision.counts.total} total (${decision.counts.critical} critical, ${decision.counts.important} important, ${decision.counts.question} question, ${decision.counts.nit} nit${decision.dual && decision.counts.consensus ? `, ${decision.counts.consensus} consensus` : ""}${decision.counts.suggestions ? `, ${decision.counts.suggestions} with code suggestions` : ""})`,
     `- **Recommended GitHub action:** \`${decision.recommendedEvent}\` _(never merges to main)_`,
   );
 
@@ -2813,7 +2821,7 @@ function parseNumberedBlocks(section) {
   return blocks.filter(Boolean);
 }
 
-const SEV_RANK = { blocker: 0, important: 1, question: 2, nit: 3 };
+const SEV_RANK = { critical: 0, blocker: 0, important: 1, question: 2, nit: 3 };
 
 export function parseLocationRef(location) {
   if (!location || /^commit\s+/i.test(location)) return null;
@@ -2877,8 +2885,8 @@ function isLineRefInDiff(diffMap, ref) {
 function parseCommentBlock(raw, id, both = false, source = "single") {
   let rest = raw.trim();
   let severity = null;
-  const sm = /^(?:\*\*|__)?\[(Blocker|Important|Question|Nit)\](?:\*\*|__)?\s*[:—–-]?\s*/i.exec(rest);
-  if (sm) { severity = sm[1].toLowerCase(); rest = rest.slice(sm[0].length); }
+  const sm = /^(?:\*\*|__)?\[(Critical|Blocker|Important|Question|Nit)\](?:\*\*|__)?\s*[:—–-]?\s*/i.exec(rest);
+  if (sm) { severity = sm[1].toLowerCase() === "blocker" ? "critical" : sm[1].toLowerCase(); rest = rest.slice(sm[0].length); }
 
   // Leading location: `path/file.ext:42`, `path/file.ext:42-48`, `commit abc1234`, or bare path/file.ext:42
   let location = null;
@@ -2960,7 +2968,8 @@ function decisionFromText(text, p = null, round = null) {
   const incomplete = /VERDICT:\s*INCOMPLETE/i.test(text ?? "");
   const approved = !incomplete && /VERDICT:\s*(APPROVED|PASS)/i.test(text ?? "");
   const counts = {
-    blocker: comments.filter((c) => c.severity === "blocker").length,
+    critical: comments.filter((c) => c.severity === "critical" || c.severity === "blocker").length,
+    blocker: comments.filter((c) => c.severity === "critical" || c.severity === "blocker").length,
     important: comments.filter((c) => c.severity === "important").length,
     question: comments.filter((c) => c.severity === "question").length,
     nit: comments.filter((c) => c.severity === "nit").length,
@@ -2969,7 +2978,7 @@ function decisionFromText(text, p = null, round = null) {
     suggestions: comments.filter((c) => c.hasSuggestion).length,
   };
   const complete = !incomplete && (/VERDICT:\s*(APPROVED|CHANGES[_ ]REQUESTED|PASS|FAIL)/i.test(text ?? ""));
-  const status = !complete ? "incomplete" : (approved && counts.blocker === 0 && counts.important === 0) ? "pass" : "fail";
+  const status = !complete ? "incomplete" : (approved && counts.critical === 0 && counts.important === 0) ? "pass" : "fail";
   return {
     round,
     dual: Boolean(p?.dual),
@@ -2983,33 +2992,44 @@ function decisionFromText(text, p = null, round = null) {
   };
 }
 
-function formatInlineBody(c) {
-  const tag = c.severity === "blocker" ? "**Blocker:** "
-    : c.severity === "nit" ? "**Nit:** "
-    : c.severity === "question" ? "**Question:** "
+function formatInlineBody(c, { stripSuggestions = false } = {}) {
+  const tag = (c.severity === "critical" || c.severity === "blocker") ? "**[Critical]** "
+    : c.severity === "important" ? "**[Important]** "
+    : c.severity === "question" ? "**[Question]** "
+    : c.severity === "nit" ? "**[Nit]** "
     : "";
-  return `${tag}${c.inlineMd}`.trim();
+  let body = c.inlineMd;
+  if (stripSuggestions) {
+    body = body.replace(/\n*```suggestion\b[\s\S]*?```\n*/gi, "\n").trim();
+  }
+  return `${tag}${body}`.trim();
 }
 
 function authorGreeting(author, status, event, { hasInline = false, hasFolded = false } = {}) {
-  const hi = author ? `Hey @${author}, ` : "";
-  const cap = author ? `Hey @${author} — ` : "";
+  const hi = author ? `Hey @${author}! ` : "Hey! ";
   if (status === "incomplete") {
-    return `${hi}sharing the review notes I have so far. One of the automated checks didn't finish cleanly, so I'm holding off on a final sign-off for now.`;
+    return `${hi}I took a first pass through the diff and dropped what I caught so far — one of my checks didn't finish cleanly, so I'll hold off on signing off until the full run completes.`;
   }
   if (event === "APPROVE" || status === "pass") {
     if (hasInline || hasFolded) {
-      return `${hi}thanks for putting this together! Overall the changes look solid and clean — left a couple of small non-blocking notes below.`;
+      return `${hi}I just scanned through this and really like how clean it turned out — nice work! I left a quick non-blocking note below, nothing that should hold this up.`;
     }
-    return `${hi}thanks for putting this together! I went through the diff and everything looks solid — clean implementation and nothing blocking from my side.`;
+    return `${hi}I just scanned through the diff — super clean work here, nicely put together! Everything looks solid on my end, so feel free to ship it whenever you're ready.`;
   }
   if (hasInline && !hasFolded) {
-    return `${cap}thanks for opening this PR! The overall direction makes sense, though I caught a few technical issues worth addressing before this lands (details inline below).`;
+    return `${hi}Thanks for putting this together — I scanned through the diff and the cleanup looks really good overall! I caught a few things I think we should tighten up before this goes in (dropped quick notes inline below).`;
   }
   if (hasInline && hasFolded) {
-    return `${cap}thanks for opening this PR! The overall direction makes sense, though there are a few technical issues to address before merging — left inline comments on the diff plus a couple of general notes below:`;
+    return `${hi}Thanks for putting this together — I scanned through the diff and the cleanup looks really good overall! I caught a few things I think we should tighten up first (left quick notes inline plus a couple below):`;
   }
-  return `${cap}thanks for opening this PR! The overall direction makes sense, though I caught a few technical issues worth addressing before this lands:`;
+  return `${hi}Thanks for putting this together — I scanned through the diff and the cleanup looks really good overall! I caught a few things I think we should tighten up before this goes in:`;
+}
+
+function authorClosing(status, event) {
+  if (status === "fail" || event === "REQUEST_CHANGES") {
+    return "Really close though — once these are squared away, ping me and I'm happy to take another quick look!";
+  }
+  return null;
 }
 
 export function buildGitHubReviewPayload(text, p = null, round = null, selectedIds = null, { event = null, diffMap = null, autoApprove = false, decision = null } = {}) {
@@ -3019,6 +3039,7 @@ export function buildGitHubReviewPayload(text, p = null, round = null, selectedI
   const picked = selectedIds
     ? allComments.filter((c) => selectedIds.has(c.id))
     : allComments.filter((c) => !hasNonNit || c.severity !== "nit");
+  const stripSuggestions = p?.reviewChecks?.suggestFixes === false;
 
   let resolvedEvent = event;
   if (!resolvedEvent) {
@@ -3036,7 +3057,7 @@ export function buildGitHubReviewPayload(text, p = null, round = null, selectedI
   for (const c of picked) {
     const ref = parseLocationRef(c.location);
     if (diffMap && ref && isLineRefInDiff(diffMap, ref)) {
-      const item = { path: ref.path, line: ref.line, side: "RIGHT", body: formatInlineBody(c) };
+      const item = { path: ref.path, line: ref.line, side: "RIGHT", body: formatInlineBody(c, { stripSuggestions }) };
       if (ref.startLine != null) {
         item.start_line = ref.startLine;
         item.start_side = "RIGHT";
@@ -3056,12 +3077,14 @@ export function buildGitHubReviewPayload(text, p = null, round = null, selectedI
   const bodyParts = [intro];
   if (folded.length > 0) {
     const list = folded.map((c) => {
-      const head = c.location ? `**\`${c.location}\`** — ${formatInlineBody(c)}` : formatInlineBody(c);
+      const head = c.location ? `**\`${c.location}\`** — ${formatInlineBody(c, { stripSuggestions })}` : formatInlineBody(c, { stripSuggestions });
       const lines = head.split("\n");
       return `- ${lines[0]}${lines.length > 1 ? "\n" + lines.slice(1).map((l) => `  ${l}`).join("\n") : ""}`;
     }).join("\n\n");
     bodyParts.push(list);
   }
+  const closing = authorClosing(dec.status, resolvedEvent);
+  if (closing) bodyParts.push(closing);
 
   const payload = {
     body: bodyParts.join("\n\n").trim(),
@@ -3098,6 +3121,14 @@ export function setReviewGhPublish(tab, patch) {
   if (!p) return;
   const next = { mode: "manual", autoApprove: false, ...(p.ghPublish ?? {}), ...patch };
   update(tab, { ghPublish: next });
+}
+
+export function setReviewSuggestFixes(tab, on) {
+  const val = Boolean(on);
+  setPrefs({ reviewSuggestFixes: val });
+  const p = pair(tab);
+  if (!p) return;
+  update(tab, { reviewChecks: { ...(p.reviewChecks ?? {}), suggestFixes: val } });
 }
 
 export async function publishPrReview(tab, round, { selectedIds = null, event = null, auto = false } = {}) {
@@ -3241,7 +3272,7 @@ async function runReviewerChecks(tab, g, round, whoKey, who, checkKinds, found, 
 
 async function prReviewRound(tab, g, overrideChecks = null, incremental = null) {
   let p = pair(tab);
-  const checks = { ...(p.reviewChecks ?? { quality: true, security: true, ponytail: false, cloudflare: false, qualityFocus: "", securityFocus: "" }), ...(overrideChecks ?? {}) };
+  const checks = { ...(p.reviewChecks ?? { quality: true, security: true, ponytail: false, cloudflare: false, suggestFixes: true, qualityFocus: "", securityFocus: "" }), ...(overrideChecks ?? {}) };
   const checkKinds = [...(checks.quality ? ["quality"] : []), ...(checks.security ? ["security"] : [])];
   if (!checkKinds.length) checkKinds.push("quality");
   const needSkills = checks.ponytail || checks.cloudflare;

@@ -358,6 +358,7 @@ class Bar {
     const prObj = p?.kind === "review" ? p.reviewTarget?.pr : null;
     const ghMode = p?.ghPublish?.mode === "auto" ? "auto" : "manual";
     const ghAutoApprove = Boolean(p?.ghPublish?.autoApprove);
+    const suggestOn = p?.reviewChecks?.suggestFixes !== false;
     const ghPub = prObj && p?.round ? p.ghPublished?.[p.round] : null;
     const body = p?.kind === "review" ? h_flex().flex_1().min_w(0).gap(6).items_center()
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
@@ -366,6 +367,13 @@ class Bar {
         .when(Boolean(p.dual), (el) => div().flex_none().px(7).h(20).flex().items_center().rounded(6).bg(t[ROLE_COLOR.reviewer2] + "22").text_color(t[ROLE_COLOR.reviewer2]).text_size(11).font_semibold().child("Dual"))
         .child(div().min_w(0).truncate().text_size(11.8).text_color(t.muted).child(p.note ?? "")))
       .child(this.verdictPill(t, p) ?? div())
+      .child(this.chip(t, "rev-suggest", [
+        svg(I("pen")).size(12).text_color(suggestOn ? t.accent : t.dim),
+        div().child("Suggest"),
+      ], () => P.setReviewSuggestFixes(p.tab, !suggestOn), {
+        active: suggestOn,
+        tip: `Suggest fixes ${suggestOn ? "ON" : "OFF"}: ${suggestOn ? "reviewers drop in short one-click GitHub suggestion code fixes" : "reviewers keep feedback plain without code-suggestion blocks"}`,
+      }))
       .when(Boolean(prObj), (el) => el.child(this.chip(t, "rev-gh-mode", [
         svg(I(ghMode === "auto" ? "repeat" : "pen")).size(12).text_color(ghMode === "auto" ? t.accent : t.dim),
         div().child(ghMode === "auto" ? "GH: Auto" : "GH: Manual"),
