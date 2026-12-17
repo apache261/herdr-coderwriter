@@ -3,6 +3,10 @@
 A layout and mods for [Herdr](https://herdr.dev) that make coding agents check each other's
 work before you see it.
 
+- **Review**: review a fellow developer's **GitHub PR** (via `gh`), branch, commit range, or
+  uncommitted diff in **Single** or **Dual** mode (two reviewers running in parallel with
+  consensus findings), built-in + custom **Quality** and **Security** checks, and optional
+  **Ponytail** / **Cloudflare** skills as additions.
 - **Pair**: a **writer** makes the change, a **reviewer** reviews the uncommitted diff, and
   they loop until the reviewer approves or a round limit is reached.
 - **Team** (preview): you give the task to a **PM**, which plans it with you. Then, subtask by
@@ -20,6 +24,27 @@ its own** (a new branch from your last commit), so your working copy is never to
 hand over.
 
 ![coderwriter](preview.png)
+
+## Review (GitHub PR / branch, Single or Dual)
+
+Built for reviewing fellow developers' code without spinning up a writer agent:
+
+- **GitHub PRs & git diffs**: **New review…** (in the bar or the `+` menu) loads open PRs via
+  `gh pr list`, or accepts any PR `#`, GitHub PR URL, local branch, git range (`main...feat`,
+  `HEAD~3..HEAD`), or uncommitted diff. With **Worktree** on, PRs and branches are checked out
+  detached in a worktree so your own working copy is never touched.
+- **Single or Dual mode**: toggle **Dual mode** to run two reviewers (e.g., Claude Opus + Codex)
+  side by side in parallel on the same diff. The combined summary surfaces **Consensus** findings
+  flagged independently by both reviewers alongside each reviewer's Quality and Security reports.
+- **Custom Quality & Security focus**: toggle built-in **Quality** and **Security** checks, type
+  your own Quality / Security instructions (or click quick preset chips like *Edge cases*,
+  *Breaking changes*, *Auth / RBAC*, *Tenant isolation*, *Perf / N+1*), and optionally add
+  **Ponytail** (`ponytail-review`) and/or **Cloudflare** (`security-audit`) skills on top.
+  Click **Focus…** in the bar anytime to run another targeted Quality or Security round without
+  starting over.
+- **Re-review & GitHub export**: **Re-review PR** fetches new commits from the PR and reviews the
+  incremental diff (`lastReviewedSha..newHeadSha`), **GitHub** opens the PR in your browser, and
+  **Copy MD** in the Reviews panel copies clean Markdown ready to paste into a GitHub PR review.
 
 ## Pair
 
@@ -228,7 +253,8 @@ overwriting. `ctrl-shift-l` switches back to your previous layout; deleting the 
 removes it.
 
 Keys (optional, in `~/.config/herdr-app/keys.json`): `coderwriter.new` (the dialog),
-`coderwriter.team` (Team on or off for the next one), `coderwriter.review`,
+`coderwriter.review-new` (the New review dialog), `coderwriter.rereview` (re-review latest PR
+commits), `coderwriter.team` (Team on or off for the next one), `coderwriter.review`,
 `coderwriter.feedback`, `coderwriter.show-handover`, `coderwriter.auto`, `coderwriter.stop`,
 `coderwriter.show-plan`, `coderwriter.show-audit`.
 

@@ -86,6 +86,7 @@ export const RECOMMENDED = {
   writer: { agent: "claude", model: "opus", effort: "medium" },
   tester: { agent: "claude", model: "sonnet", effort: "medium" },
   reviewer: { agent: "claude", model: "opus", effort: "high" },
+  reviewer2: { agent: "codex", model: "", effort: "high" },
   docs: { agent: "claude", model: "sonnet", effort: "low" },
 };
 export const MODELS = {
@@ -148,11 +149,17 @@ export const REVIEW_DIR = ".coderwriter";
 
 export function prefs() {
   const raw = shared(PREFS) ?? {};
-  const p = { writer: "claude", reviewer: "claude", max: 3, auto: true, oneShot: false, lens: false, team: false, tester: "claude", pm: "claude", docs: "claude", docsOn: true, worktree: true, turnLimit: 30, ...raw, ...(raw.autoDefault ? {} : { auto: true }) };
+  const p = {
+    writer: "claude", reviewer: "claude", reviewer2: "codex", max: 3, auto: true, oneShot: false, lens: false, team: false,
+    tester: "claude", pm: "claude", docs: "claude", docsOn: true, worktree: true, turnLimit: 30,
+    reviewDual: true, reviewQuality: true, reviewSecurity: true, reviewPonytail: false, reviewCloudflare: false,
+    reviewQualityFocus: "", reviewSecurityFocus: "", reviewWorktree: true,
+    ...raw, ...(raw.autoDefault ? {} : { auto: true }),
+  };
   p.flags = { claude: "", codex: "", gemini: "", antigravity: "", ...(p.flags ?? {}) };
   p.menu = { claude: false, codex: false, gemini: false, antigravity: false, ...(p.menu ?? {}) };
   p.models = Array.isArray(p.models) ? p.models : [];
-  p.commands = { writer: "", reviewer: "", tester: "", pm: "", docs: "", ...(p.commands ?? {}) };
+  p.commands = { writer: "", reviewer: "", reviewer2: "", tester: "", pm: "", docs: "", ...(p.commands ?? {}) };
   p.tune = Object.fromEntries(Object.entries(RECOMMENDED).map(([role, d]) => [role, { model: d.model, effort: d.effort, ...(p.tune?.[role] ?? {}) }]));
   p.tests = p.tests && typeof p.tests === "object" ? p.tests : {};
   return p;
@@ -1032,9 +1039,14 @@ async function ensureAgyPmAgent(machine, folder = null) {
   const r = await exec("sh", ["-c", script, "sh", AGY_PM_AGENT, AGY_PM_MD], { timeout: 10000, ...(machine ? { on: machine } : {}) }).catch(() => null);
   return r?.code === 0;
 }
+const REVIEW_CHARTER = `You are a CODE REVIEWER helping a developer review a teammate's pull request or branch in this folder. ` +
+  `Inspect the requested git diff and verify callers, types, and existing behavior in the codebase before reporting issues. ` +
+  `Write constructive, concrete, evidence-backed findings with exact file:line references suitable for sharing with a fellow developer. ` +
+  `You NEVER edit project files (you may only write your review report inside ${REVIEW_DIR}/).` + ALWAYS;
+
 export function charterArgs(key, role, opts = {}) {
   const team = opts.team ?? true;
-  const charter = (team ? CHARTERS : PAIR_CHARTERS)[role];
+  const charter = opts.review ? REVIEW_CHARTER : (team ? CHARTERS : PAIR_CHARTERS)[role];
   if (!charter) return [];
   if (key === "claude") {
     return ["--append-system-prompt", charter, ...(team && role === "pm" ? ["--disallowedTools", "Agent,Task"] : [])];
@@ -2169,19 +2181,21 @@ async function reviewRound(tab, g, kinds = null) {
   if (!kinds && p.lens && !lens) {
     notify({ title: "coderwriter: Ponytail review not installed", body: `Reviewing without it. ${SKILLS.lens.install}`, level: "warning" });
   }
-  await settle(tab, g, p.writer.t, "writer");
-  const gitCheck = await checkGitIntegrity(tab, "writer");
-  if (gen[tab] !== g) throw new Cancelled();
-  if (!gitCheck.ok) return pauseForSafety(tab, [gitCheck.reason], "git");
+  if (p.writer?.t) await settle(tab, g, p.writer.t, "writer");
+  if (p.kind !== "review") {
+    const gitCheck = await checkGitIntegrity(tab, "writer");
+    if (gen[tab] !== g) throw new Cancelled();
+    if (!gitCheck.ok) return pauseForSafety(tab, [gitCheck.reason], "git");
+  }
   const round = (p.round ?? 0) + 1;
   await checkpoint(tab, round);
   p = pair(tab);
-  if (!kinds) {
+  if (!kinds && p.kind !== "review") {
     const safety = await checkDestruction(p, p.checkpoints?.[0] ?? null, p.checkpoints?.[round] ?? null);
     if (gen[tab] !== g) throw new Cancelled();
     if (!safety.ok && safety.sig !== p.safetyAck) return pauseForSafety(tab, safety.issues, safety.sig);
   }
-  const passed = await runTests(tab, round);
+  const passed = p.kind === "review" ? null : await runTests(tab, round);
   if (gen[tab] !== g) throw new Cancelled();
   if (passed === false) {
     update(tab, { phase: "tests_failed", note: `Tests failed before round ${round}: Feedback sends them to the writer` });
@@ -2281,7 +2295,9 @@ export function review(tab) {
   const alert = pair(tab)?.safetyAlert;
   update(tab, { pauseReason: null, ...(alert?.sig ? { safetyAck: alert.sig, safetyAlert: null } : {}) });
   return job(tab, async (g) => {
-    if (pair(tab)?.kind !== "team") {
+    const cur = pair(tab);
+    if (cur?.kind === "review") return prReviewRound(tab, g);
+    if (cur?.kind !== "team") {
       const v = await reviewRound(tab, g);
       if (v === "approved") await finishApproval(tab);
       return v;
@@ -2423,19 +2439,445 @@ async function arrangeTeam(w, r, tt, pm, docs = null) {
   run("pane.focus", { terminal: pm ?? w }); // you talk to the PM first
 }
 
-async function launchRole({ spaceId, rawTab, machine, folder, role, agent, inTab = true, team = false, oneShot = false, agyPmAgent = false }) {
+async function launchRole({ spaceId, rawTab, machine, folder, role, agent, inTab = true, team = false, review = false, oneShot = false, agyPmAgent = false }) {
   const args = ["run", "--bg", "--keep", "--json", "--no-parent", "--cwd", folder];
   if (machine) args.push("--on", machine);
   if (inTab) args.push("--label", `herdr.space=${spaceId}`, "--label", `herdr.tab=${rawTab}`);
   const win = isWin(machine, folder);
   const argv = withShellPath(
-    launchArgv(agent, role, { oneShot, extra: charterArgs(agent.key, role, { team, agyPmAgent }), win }),
+    launchArgv(agent, role, { oneShot, extra: charterArgs(agent.key, role, { team, review, agyPmAgent }), win }),
     { machine, folder },
   );
   args.push("--label", `coderwriter.role=${role}`, "--label", `coderwriter.pair=${rawTab}`, "--", ...argv);
   const r = await hcJson(args);
   if (!r.address) throw new Error(`Could not start the ${role} (${agent.name})`);
   return r.address;
+}
+
+// ---- GitHub PR & branch review mode (single or dual reviewers) ------------------
+// A standalone review session (kind: "review") for reviewing fellow developers' GitHub
+// PRs, branches, commit ranges, or uncommitted diffs. Supports Single or Dual reviewers
+// (running in parallel), built-in + custom Quality and Security checks, and optional
+// Ponytail / Cloudflare skills.
+
+export function parsePrInput(raw) {
+  const s = (raw ?? "").trim();
+  if (!s) return { mode: "uncommitted" };
+  if (s.startsWith("-")) return { mode: "invalid", error: "Target cannot start with '-'" };
+  const url = /^https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/(\d+)(?:\/.*)?$/i.exec(s);
+  if (url) return { mode: "pr", prNumber: url[1], prRef: s.replace(/\/(files|commits|checks).*$/i, "") };
+  const num = /^#?(\d+)$/.exec(s);
+  if (num) return { mode: "pr", prNumber: num[1], prRef: num[1] };
+  if (/\s/.test(s)) return { mode: "invalid", error: "Branch, ref, or PR cannot contain spaces" };
+  if (s.includes("..")) return { mode: "range", range: s };
+  return { mode: "branch", ref: s };
+}
+
+export async function listGitHubPrs(folder, machine = null) {
+  const opts = { cwd: folder, timeout: 15000, ...(machine ? { on: machine } : {}) };
+  try {
+    const r = await exec("gh", ["pr", "list", "--limit", "20", "--json", "number,title,author,headRefName,baseRefName,headRefOid,url,isDraft,updatedAt"], opts);
+    if (r.code !== 0) {
+      const msg = linesOf((r.stderr || r.stdout || "").trim()).filter(Boolean)[0] || "gh pr list failed";
+      return { ok: false, prs: [], error: msg };
+    }
+    const prs = JSON.parse(r.stdout || "[]");
+    return { ok: true, prs: Array.isArray(prs) ? prs : [], error: null };
+  } catch (e) {
+    return { ok: false, prs: [], error: String(e.message ?? e) };
+  }
+}
+
+export async function fetchGitHubPr(folder, machine, prRef) {
+  const ref = String(prRef ?? "").trim();
+  if (!ref || ref.startsWith("-")) throw new Error("Invalid PR reference");
+  const opts = { cwd: folder, timeout: 20000, ...(machine ? { on: machine } : {}) };
+  const r = await exec("gh", ["pr", "view", ref, "--json", "number,title,body,author,headRefName,baseRefName,headRefOid,baseRefOid,url,state,isDraft"], opts);
+  if (r.code !== 0) {
+    throw new Error(linesOf((r.stderr || r.stdout || "").trim()).filter(Boolean).pop() || `Could not load PR ${ref} via gh`);
+  }
+  const pr = JSON.parse(r.stdout || "{}");
+  if (!pr?.number) throw new Error(`PR ${ref} not found`);
+  return pr;
+}
+
+const ADD_REVIEW_WT = [
+  'set -e',
+  'dir="$1"; slug="$2"; prnum="$3"; ref="$4"; base="$5"',
+  'case "$dir" in "~") dir="$HOME" ;; "~/"*) dir="$HOME/${dir#"~/"}" ;; esac',
+  'top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "not a git repository" >&2; exit 3; }',
+  'path="$dir/$(basename "$top")/$slug"',
+  'if [ -n "$prnum" ]; then',
+  '  [ -n "$base" ] && git -C "$top" fetch -q origin "$base" >/dev/null 2>&1 || true',
+  '  git -C "$top" fetch -q origin "pull/$prnum/head" >&2',
+  '  git -C "$top" worktree add -q --detach "$path" FETCH_HEAD >&2',
+  'else',
+  '  git -C "$top" worktree add -q --detach "$path" "$ref" >&2',
+  'fi',
+  'head_sha=$(git -C "$path" rev-parse HEAD)',
+  'base_sha=""',
+  'for cand in ${base:+"origin/$base" "$base"} "origin/HEAD" "origin/main" "main" "origin/master" "master"; do',
+  '  if mb=$(git -C "$path" merge-base "$cand" HEAD 2>/dev/null); then base_sha="$mb"; break; fi',
+  'done',
+  'printf "%s\\n%s\\n%s\\n" "$path" "$head_sha" "$base_sha"',
+].join("\n");
+
+const WIN_ADD_REVIEW_WT = [
+  'param($dir,$slug,$prnum,$ref,$base)',
+  '$dir=$dir -replace "\\\\","/"; if($dir -eq "~"){$dir=$HOME} elseif($dir -like "~/*"){$dir=($HOME -replace "\\\\","/").TrimEnd("/") + $dir.Substring(1)}',
+  '$top=(git rev-parse --show-toplevel 2>$null); if($LASTEXITCODE -ne 0 -or -not $top){[Console]::Error.WriteLine("not a git repository"); exit 3}; $top="$top".Trim()',
+  '$name=Split-Path -Leaf $top; $path="$($dir.TrimEnd(\'/\'))/$name/$slug"',
+  'if($prnum){',
+  '  if($base){ git -C $top fetch -q origin $base *>$null }',
+  '  git -C $top fetch -q origin "pull/$prnum/head" 1>&2; if($LASTEXITCODE -ne 0){exit 1}',
+  '  git -C $top worktree add -q --detach $path FETCH_HEAD 1>&2; if($LASTEXITCODE -ne 0){exit 1}',
+  '} else {',
+  '  git -C $top worktree add -q --detach $path $ref 1>&2; if($LASTEXITCODE -ne 0){exit 1}',
+  '}',
+  '$headSha=(git -C $path rev-parse HEAD).Trim(); if($LASTEXITCODE -ne 0){exit 1}',
+  '$baseSha=""; $cands=@(); if($base){$cands+=@("origin/$base",$base)}; $cands+=@("origin/HEAD","origin/main","main","origin/master","master")',
+  'foreach($c in $cands){ $mb=(git -C $path merge-base $c HEAD 2>$null); if($LASTEXITCODE -eq 0 -and $mb){ $baseSha="$mb".Trim(); break } }',
+  'Write-Output "$path`n$headSha`n$baseSha"',
+].join("\n");
+
+export async function makeReviewWorktree(folder, machine, { pr = null, ref = "", base = "" } = {}) {
+  let dir = "~/.herdr/worktrees";
+  try { dir = JSON.parse((await readTextFile(`${appHome()}/settings.json`)) ?? "{}")?.worktrees?.directory || dir; } catch { /* default */ }
+  const id = Math.random().toString(16).slice(2, 6);
+  const label = pr ? `cw-pr-${pr.number}-${id}` : `cw-rev-${(ref || "head").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "ref"}-${id}`;
+  const prNum = pr ? String(pr.number) : "";
+  const baseName = (base || pr?.baseRefName || "").trim();
+  const targetRef = ref || "HEAD";
+  if (targetRef.startsWith("-") || baseName.startsWith("-")) throw new Error("Invalid git ref");
+  const opts = { cwd: folder, timeout: 600000, ...(machine ? { on: machine } : {}) };
+  const r = isWin(machine, folder)
+    ? await ps(WIN_ADD_REVIEW_WT, [dir, label, prNum, targetRef, baseName], opts)
+    : await exec("sh", ["-c", ADD_REVIEW_WT, "sh", dir, label, prNum, targetRef, baseName], opts);
+  if (r.code !== 0) throw new Error(`Could not prepare review worktree: ${linesOf((r.stderr || r.stdout || "").trim()).pop()}`);
+  const [path = "", headSha = "", baseSha = ""] = linesOf(r.stdout).map((l) => l.trim());
+  return { path, headSha: headSha || pr?.headRefOid || null, baseSha: baseSha || pr?.baseRefOid || null, branch: pr ? `PR #${pr.number}` : targetRef };
+}
+
+// Resolve head/base SHAs without creating a worktree (leaves the user's working copy untouched).
+export async function resolveReviewRefs(folder, machine, { pr = null, ref = "", base = "" } = {}) {
+  const opts = { cwd: folder, timeout: 60000, ...(machine ? { on: machine } : {}) };
+  const baseName = (base || pr?.baseRefName || "").trim();
+  const targetRef = (ref || "").trim();
+  if (targetRef.startsWith("-") || baseName.startsWith("-")) throw new Error("Invalid git ref");
+  let headSha = null;
+  if (pr?.number) {
+    if (baseName) await exec("git", ["fetch", "-q", "origin", baseName], opts).catch(() => null);
+    const fr = await exec("git", ["fetch", "-q", "origin", `pull/${pr.number}/head`], opts);
+    if (fr.code !== 0) throw new Error(`Could not fetch PR #${pr.number}: ${linesOf((fr.stderr || fr.stdout || "").trim()).pop()}`);
+    const fh = await exec("git", ["rev-parse", "FETCH_HEAD"], opts);
+    headSha = fh.code === 0 ? fh.stdout.trim() : pr.headRefOid ?? null;
+  } else if (targetRef) {
+    const rh = await exec("git", ["rev-parse", "--verify", targetRef], opts);
+    if (rh.code !== 0) throw new Error(`Could not resolve ref "${targetRef}"`);
+    headSha = rh.stdout.trim();
+  }
+  let baseSha = null;
+  if (headSha) {
+    for (const cand of [...(baseName ? [`origin/${baseName}`, baseName] : []), "origin/HEAD", "origin/main", "main", "origin/master", "master"]) {
+      const mb = await exec("git", ["merge-base", cand, headSha], opts).catch(() => null);
+      if (mb?.code === 0 && mb.stdout.trim()) { baseSha = mb.stdout.trim(); break; }
+    }
+    baseSha = baseSha || pr?.baseRefOid || null;
+  }
+  return { headSha, baseSha };
+}
+
+export function askReviewFocus(tab) {
+  openOverlay({ mod: "coderwriter", kind: "dialog", width: 540, height: 500, props: { role: "reviewfocus", tab } });
+}
+
+function prDiffScope(p, incremental = null) {
+  const t = p.reviewTarget ?? {};
+  const pr = t.pr ?? null;
+  const parts = [];
+  if (pr) {
+    const author = pr.author?.login ? ` by @${pr.author.login}` : "";
+    parts.push(`GitHub PR #${pr.number}${author}: "${pr.title}" (${pr.headRefName} → ${pr.baseRefName}${pr.url ? `, ${pr.url}` : ""}).`);
+    const body = (pr.body ?? "").trim();
+    if (body) {
+      const clipped = body.length > 2500 ? body.slice(0, 2500) + "\n… (PR description truncated)" : body;
+      parts.push(`PR description:\n${quoted(clipped)}`);
+    }
+  }
+  if (incremental?.fromSha && incremental?.toSha) {
+    parts.push(`INCREMENTAL RE-REVIEW: the author pushed new commits since your previous review. Start with \`git diff ${incremental.fromSha}..${incremental.toSha}\` and check whether findings from ${REVIEW_DIR}/review-${(p.round ?? 1) - 1}.md were resolved and whether any new issues were introduced.`);
+    if (t.baseSha) parts.push(`The full PR diff is \`git diff ${t.baseSha}..${incremental.toSha}\`.`);
+  } else if (t.mode === "range" && t.range) {
+    parts.push(`Review the git diff \`git diff ${t.range}\` (and \`git log --oneline ${t.range}\` for commit context).`);
+  } else if (t.baseSha && t.headSha) {
+    parts.push(`Review the diff \`git diff ${t.baseSha}..${t.headSha}\` (and \`git log --oneline ${t.baseSha}..${t.headSha}\` for commit context; ignore ${REVIEW_DIR}/).`);
+  } else if (t.base) {
+    parts.push(`Review the diff \`git diff ${t.base}...HEAD\` (and \`git log --oneline ${t.base}..HEAD\`; ignore ${REVIEW_DIR}/).`);
+  } else {
+    parts.push(`Review the uncommitted changes in this folder (\`git status\`, \`git diff\`, untracked files; ignore ${REVIEW_DIR}/).`);
+  }
+  return parts.join("\n\n");
+}
+
+export function prCheckBrief(p, round, kind, file, found, checks, incremental = null) {
+  const qFocus = (checks.qualityFocus ?? "").trim();
+  const sFocus = (checks.securityFocus ?? "").trim();
+  const scope = prDiffScope(p, incremental);
+  const t = p.tests;
+  const testsNote = t?.round === round
+    ? (t.state === "pass" ? ` The test command (\`${t.cmd}\`) passed.` : ` The test command (\`${t.cmd}\`) failed (output in ${t.file}); factor that into your review.`)
+    : "";
+  const format = ` Verify every finding against the actual code in this repo (check callers, types, and existing tests — no guesswork or unverified nits).` +
+    ` Write your review to ${file}:` +
+    ` first line exactly "VERDICT: PASS" (ready to approve, or only minor non-blocking nits) or "VERDICT: FAIL" (has blocking or important issues to fix before merge);` +
+    ` then a brief 1–2 line summary, followed by numbered findings, most important first, each prefixed with [Blocker], [Important], [Nit], or [Question], with \`path/to/file:line\`, why it matters, and a concrete suggested fix in a constructive tone for a fellow developer.` +
+    ` Put non-blocking nits/questions clearly tagged so they don't force VERDICT: FAIL. Do not edit project files.` + FINISH + ` Then stop.`;
+
+  if (kind === "security") {
+    const custom = sFocus ? `\n\nUSER'S CUSTOM SECURITY FOCUS (check every item explicitly and report findings or confirm checked):\n${quoted(sFocus)}` : "";
+    const skill = checks.cloudflare && found?.security
+      ? ` Also read ${found.security} (Cloudflare's security-audit skill) and apply its security principles and anti-patterns to this diff (do not run a full-repo audit).`
+      : "";
+    return `You are conducting a SECURITY code review (round ${round}) for a fellow developer.\n\n${scope}${custom}\n\n` +
+      `Check this change for real security vulnerabilities: injection (SQL, shell, template, SSRF), XSS/CSRF, authentication and authorization (RBAC, IDOR, tenant isolation), path traversal, secrets or PII in code/logs/errors, unsafe deserialization, weak crypto, risky new dependencies, and privilege escalation.` +
+      ` Report only real, plausible issues with a concrete attack scenario or failure path — no generic paranoia.` +
+      skill + testsNote + format;
+  }
+
+  const custom = qFocus ? `\n\nUSER'S CUSTOM QUALITY FOCUS (check every item explicitly and report findings or confirm checked):\n${quoted(qFocus)}` : "";
+  const skill = checks.ponytail && found?.lens
+    ? ` Also read ${found.lens} (the ponytail-review skill) and follow its review lens while keeping the output format below.`
+    : "";
+  return `You are conducting a QUALITY code review (round ${round}) for a fellow developer.\n\n${scope}${custom}\n\n` +
+    `Check this change for correctness, bugs, edge cases, regressions, broken callers, error handling, concurrency/race conditions, performance pitfalls, missing or weakened tests, API/schema compatibility, and code clarity.` +
+    skill + testsNote + format;
+}
+
+export function combineReviewRound(round, p, results, checks = {}, incremental = null) {
+  const bad = results.filter((r) => r.state === "missing" || r.state === "unknown");
+  const failed = results.filter((r) => r.state === "fail");
+  const head = bad.length ? "VERDICT: INCOMPLETE" : failed.length ? "VERDICT: CHANGES_REQUESTED" : "VERDICT: APPROVED";
+  const mark = { pass: "✓", fail: "✗", missing: "?", unknown: "?" };
+  const strip = results.map((r) => `${r.label} ${mark[r.state] ?? "?"}`).join(" · ");
+  const pr = p.reviewTarget?.pr;
+  const titleLine = pr ? `PR #${pr.number}: ${pr.title}` : p.reviewTarget?.range || p.reviewTarget?.ref || "Uncommitted changes";
+  const focusTags = [
+    ...(checks.qualityFocus?.trim() ? [`Quality focus: ${short(checks.qualityFocus.trim(), 80)}`] : []),
+    ...(checks.securityFocus?.trim() ? [`Security focus: ${short(checks.securityFocus.trim(), 80)}`] : []),
+    ...(checks.ponytail ? ["+Ponytail"] : []),
+    ...(checks.cloudflare ? ["+Cloudflare"] : []),
+    ...(incremental ? [`Incremental ${shortSha(incremental.fromSha)}..${shortSha(incremental.toSha)}`] : []),
+  ];
+  const parts = [head, "", `Round ${round} (${titleLine}): ${strip}`];
+  if (focusTags.length) parts.push("", `> ${focusTags.join(" · ")}`);
+
+  // Dual-mode consensus: findings raised independently by BOTH Reviewer 1 and Reviewer 2.
+  if (p.dual) {
+    const r1Findings = results.filter((r) => r.who === "r1" && r.text).flatMap((r) => findingsOf(r.text));
+    const r2Findings = results.filter((r) => r.who === "r2" && r.text).flatMap((r) => findingsOf(r.text));
+    const agreed = [];
+    for (const f1 of r1Findings) {
+      if (r2Findings.some((f2) => similar(f1, f2)) && !agreed.some((a) => similar(a, f1))) agreed.push(f1);
+    }
+    if (agreed.length) {
+      parts.push("", `## Consensus (flagged by both ${p.reviewer?.name ?? "Reviewer 1"} and ${p.reviewer2?.name ?? "Reviewer 2"})`, "");
+      agreed.forEach((f, i) => parts.push(`${i + 1}. ${f}`));
+    }
+  }
+
+  for (const r of [...failed, ...bad, ...results.filter((x) => x.state === "pass")]) {
+    const at = r.file ? ` (${r.file})` : "";
+    const statusLabel = r.state === "pass" ? "PASS" : r.state === "fail" ? "CHANGES REQUESTED" : "NO RESULT";
+    if (r.state === "missing" || r.state === "unknown") {
+      parts.push("", `## ${r.label}: ${statusLabel}${at}`, "", r.state === "missing" ? `No report${r.why ? `: ${r.why}` : ""}.` : "The report has no VERDICT line.");
+      continue;
+    }
+    let body = (r.text ?? "").replace(/^.*VERDICT:.*$/m, "").trim();
+    if (!body && r.state === "pass") {
+      parts.push("", `## ${r.label}: PASS${at}`);
+      continue;
+    }
+    if (body.length > MAX_SECTION) body = body.slice(0, MAX_SECTION) + `\n\n… (cut here; the rest is in ${r.file})`;
+    parts.push("", `## ${r.label}: ${statusLabel}${at}`, "", body);
+  }
+  return parts.join("\n") + "\n";
+}
+
+export function formatForGitHub(text, p = null, round = null) {
+  const cleaned = (text ?? "")
+    .replace(/^VERDICT:\s*.*\r?\n+/i, "")
+    .replace(/\s*\(\.coderwriter\/[^)]+\)/g, "")
+    .trim();
+  const pr = p?.reviewTarget?.pr;
+  const header = pr
+    ? `### Code Review — PR #${pr.number}: ${pr.title}`
+    : `### Code Review${round ? ` (Round ${round})` : ""}`;
+  return `${header}\n\n${cleaned}\n`;
+}
+
+async function runReviewerChecks(tab, g, round, whoKey, who, checkKinds, found, checks, incremental) {
+  const out = [];
+  for (const kind of checkKinds) {
+    const id = `${whoKey}-${kind}`;
+    const file = `${REVIEW_DIR}/round-${round}/${id}.md`;
+    const p = pair(tab);
+    await prepareRepoFile(p, file);
+    const brief = prCheckBrief(p, round, kind, file, found, checks, incremental);
+    const roleLabel = whoKey === "r2" ? "reviewer 2" : "reviewer";
+    await say(tab, g, who.t, roleLabel, brief);
+    const res = await remind(tab, g, who.t, roleLabel, file, () => readStage(pair(tab), file),
+      (r) => r.state === "missing" || r.state === "unknown", ["PASS", "FAIL"]);
+    const label = p.dual
+      ? `${who.name || (whoKey === "r2" ? "Reviewer 2" : "Reviewer 1")} · ${kind === "security" ? "Security" : "Quality"}`
+      : (kind === "security" ? "Security" : "Quality");
+    out.push({ id, who: whoKey, kind, label, ...res });
+    update(tab, { stageResults: { ...(pair(tab).stageResults ?? {}), [id]: res.state } });
+  }
+  return out;
+}
+
+async function prReviewRound(tab, g, overrideChecks = null, incremental = null) {
+  let p = pair(tab);
+  const checks = { ...(p.reviewChecks ?? { quality: true, security: true, ponytail: false, cloudflare: false, qualityFocus: "", securityFocus: "" }), ...(overrideChecks ?? {}) };
+  const checkKinds = [...(checks.quality ? ["quality"] : []), ...(checks.security ? ["security"] : [])];
+  if (!checkKinds.length) checkKinds.push("quality");
+  const needSkills = checks.ponytail || checks.cloudflare;
+  const found = needSkills ? await findSkills(p.folder, p.machine) : {};
+  if (checks.ponytail && !found.lens) {
+    notify({ title: "coderwriter: Ponytail review not installed", body: `Continuing with built-in Quality review. ${SKILLS.lens.install}`, level: "warning" });
+  }
+  if (checks.cloudflare && !found.security) {
+    notify({ title: "coderwriter: Cloudflare security skill not installed", body: `Continuing with built-in Security review. ${SKILLS.security.install}`, level: "warning" });
+  }
+  const round = (p.round ?? 0) + 1;
+  await checkpoint(tab, round);
+  p = pair(tab);
+  const stageIds = [];
+  if (pairTestCommand(p)) stageIds.push("tests");
+  for (const kind of checkKinds) stageIds.push(`r1-${kind}`);
+  if (p.dual && p.reviewer2?.t) {
+    for (const kind of checkKinds) stageIds.push(`r2-${kind}`);
+  }
+  const activeDesc = `${p.dual ? "Dual review" : "Review"} (${checkKinds.join(" + ")})`;
+  update(tab, {
+    round, phase: "reviewing", verdict: null, repeats: [], stageResults: {},
+    reviewChecks: checks, reviewStages: stageIds,
+    reviewStagesByRound: { ...(p.reviewStagesByRound ?? {}), [round]: stageIds },
+    note: `Round ${round}: ${activeDesc}${incremental ? " · new commits" : ""}`,
+  });
+
+  const results = [];
+  if (pairTestCommand(p)) {
+    const tr = await testsStage(tab, g, round);
+    if (gen[tab] !== g) throw new Cancelled();
+    results.push({ id: "tests", who: "tests", kind: "tests", label: "Tests", ...tr });
+    update(tab, { stageResults: { ...(pair(tab).stageResults ?? {}), tests: tr.state } });
+  }
+
+  const runners = [runReviewerChecks(tab, g, round, "r1", p.reviewer, checkKinds, found, checks, incremental)];
+  if (p.dual && p.reviewer2?.t) {
+    runners.push(runReviewerChecks(tab, g, round, "r2", p.reviewer2, checkKinds, found, checks, incremental));
+  }
+  const batches = await Promise.all(runners);
+  if (gen[tab] !== g) throw new Cancelled();
+  for (const batch of batches) results.push(...batch);
+
+  await guardReviewerEdits(tab, g, pair(tab)?.checkpoints?.[round] ?? null, round);
+  const file = `${REVIEW_DIR}/review-${round}.md`;
+  const combined = combineReviewRound(round, pair(tab), results, checks, incremental);
+  const w = await writeRepoFile(pair(tab), file, combined);
+  if (!w.ok) throw new Error(`Could not write ${file}: ${w.err}`);
+  const v = await verdictOf(pair(tab), round);
+  const summary = results.map((r) => `${r.label} ${r.state === "pass" ? "✓" : r.state === "fail" ? "✗" : "?"}`).join(" · ");
+  const curTarget = pair(tab)?.reviewTarget ?? {};
+  const headNow = curTarget.headSha ?? (await gitHeadInfo(pair(tab)))?.head ?? null;
+  update(tab, {
+    phase: "reviewed", verdict: v.verdict,
+    reviewTarget: { ...curTarget, lastReviewedSha: headNow },
+    note: `Round ${round}: ${summary}`,
+  });
+  notify({
+    title: `coderwriter: review round ${round} ready`,
+    body: `${v.summary} · ${summary}`,
+    level: v.verdict === "approved" ? "success" : "info",
+    action: { name: "tab.select", args: { id: tab } },
+  });
+  return v.verdict;
+}
+
+export function reviewWithFocus(tab, checks) {
+  update(tab, { pauseReason: null });
+  return job(tab, async (g) => {
+    const p = pair(tab);
+    if (!p || p.kind !== "review") throw new Error("Not a review tab");
+    return prReviewRound(tab, g, checks);
+  });
+}
+
+export function rereviewPr(tab) {
+  update(tab, { pauseReason: null });
+  return job(tab, async (g) => {
+    const p = pair(tab);
+    if (!p || p.kind !== "review") throw new Error("Not a review tab");
+    const t = p.reviewTarget ?? {};
+    let incremental = null;
+    if (t.pr?.number) {
+      update(tab, { phase: "reviewing", note: `Fetching latest commits for PR #${t.pr.number}…` });
+      const prevSha = t.lastReviewedSha || t.headSha || (await gitHeadInfo(p))?.head || null;
+      const fr = await gitExec(p, ["fetch", "-q", "origin", `pull/${t.pr.number}/head`], 60000);
+      if (gen[tab] !== g) throw new Cancelled();
+      if (fr.code !== 0) throw new Error(`Could not fetch PR #${t.pr.number}: ${linesOf((fr.stderr || fr.stdout || "").trim()).pop()}`);
+      const fh = await gitExec(p, ["rev-parse", "FETCH_HEAD"], 10000);
+      const newSha = fh.code === 0 ? fh.stdout.trim() : null;
+      if (newSha && prevSha && newSha !== prevSha) {
+        if (p.worktree) {
+          const co = await gitExec(p, ["checkout", "-q", "--detach", "FETCH_HEAD"], 30000);
+          if (co.code !== 0) throw new Error(`Could not check out new PR head: ${linesOf((co.stderr || co.stdout || "").trim()).pop()}`);
+        }
+        update(tab, { reviewTarget: { ...t, headSha: newSha } });
+        incremental = { fromSha: prevSha, toSha: newSha };
+      } else {
+        notify({ title: "coderwriter", body: `PR #${t.pr.number} has no new commits since last review — re-running full review`, level: "info" });
+      }
+    }
+    return prReviewRound(tab, g, null, incremental);
+  });
+}
+
+export async function startReview({ space, folder, sourceFolder = null, reviewer, reviewer2 = null, dual = false, reviewTarget, reviewChecks, worktree = null, turnLimit = 30 }) {
+  const machine = space.machine ?? null;
+  const strip = (id) => (machine && id.startsWith(machine + "/") ? id.slice(machine.length + 1) : id);
+  const raw = newTabId();
+  const tab = machine ? `${machine}/${raw}` : raw;
+  folder = folder || space.folder || home();
+  sourceFolder = sourceFolder || folder;
+  await excludeReviews(folder, machine);
+  const launch = (role, agent) => launchRole({ spaceId: strip(space.id), rawTab: raw, machine, folder, role, agent, inTab: true, team: false, review: true });
+  const r1 = await launch("reviewer", reviewer);
+  const r2 = dual && reviewer2 ? await launch("reviewer2", reviewer2) : null;
+  const pr = reviewTarget?.pr ?? null;
+  const taskLabel = pr ? `PR #${pr.number}: ${pr.title}` : reviewTarget?.range || reviewTarget?.ref || "Uncommitted changes";
+  update(tab, {
+    tab, space: space.id, machine, folder, sourceFolder, task: taskLabel,
+    kind: "review", dual: Boolean(dual && r2),
+    reviewer: { agent: reviewer.key, name: reviewer.name, t: r1 },
+    reviewer2: r2 ? { agent: reviewer2.key, name: reviewer2.name, t: r2 } : null,
+    reviewTarget, reviewChecks, reviewStages: [],
+    round: 0, max: 10, auto: false, worktree, turnLimit, verdict: null, phase: "starting", note: "Starting reviewer(s)…", started: Date.now(),
+  });
+  await cleanRoundFiles(pair(tab)).catch(() => null);
+  const headInfo = await gitHeadInfo(pair(tab));
+  if (headInfo) update(tab, { baseHead: headInfo.head, baseBranch: headInfo.branch });
+  await checkpoint(tab, 0);
+  for (let i = 0; i < 40; i++) {
+    if (spaces().some((s) => s.tabs.some((x) => x.id === tab))) break;
+    await sleep(250);
+  }
+  const shortTitle = pr ? `PR #${pr.number} · ${pr.title.slice(0, 20)}` : taskLabel.slice(0, 28);
+  run("tab.rename", { id: tab, name: `review · ${shortTitle}` });
+  run("tab.select", { id: tab });
+  await job(tab, (g) => prReviewRound(tab, g));
+  return tab;
 }
 
 // Start a pair: two agents in a new tab of `space`, writer left, reviewer right.
@@ -2515,12 +2957,13 @@ export function resumeNote() {
       changed = true;
     }
     const bothLive = live.has(p.writer?.t) && live.has(p.reviewer?.t);
-    if (p.auto && bothLive && ["writing", "written", "fixing"].includes(p.phase)) {
+    if (p.kind !== "review" && p.auto && bothLive && ["writing", "written", "fixing"].includes(p.phase)) {
       all[tab] = { ...all[tab], pauseReason: null, note: "Re-attached after reload: waiting for turn to finish" };
       reattach.push(tab);
       changed = true;
     } else if (["starting", "writing", "reviewing", "auditing", "fixing", "planning", "documenting", "reporting", "handing_over"].includes(p.phase) || p.auto) {
-      all[tab] = { ...all[tab], auto: false, phase: "paused", pauseReason: "Herdr reloaded", note: "Paused (Herdr reloaded): press Review, Handover or Auto to go on" };
+      all[tab] = { ...all[tab], auto: false, phase: "paused", pauseReason: "Herdr reloaded",
+        note: p.kind === "review" ? "Paused (Herdr reloaded): press Re-review or Focus… to continue" : "Paused (Herdr reloaded): press Review, Handover or Auto to go on" };
       changed = true;
     }
   }
@@ -2528,11 +2971,11 @@ export function resumeNote() {
   for (const tab of reattach) setAuto(tab, true);
 }
 
-// Drop pairs whose agents are both gone (tab closed).
+// Drop pairs/reviews whose agents are all gone (tab closed).
 export function prune() {
   const live = new Set(terminals().filter((t) => t.state === "live").map((t) => t.address));
   const all = pairs();
-  const keep = Object.fromEntries(Object.entries(all).filter(([, p]) => live.has(p.writer?.t) || live.has(p.reviewer?.t)));
+  const keep = Object.fromEntries(Object.entries(all).filter(([, p]) => live.has(p.writer?.t) || live.has(p.reviewer?.t) || live.has(p.reviewer2?.t)));
   if (Object.keys(keep).length === Object.keys(all).length) return;
   setShared(PAIRS, keep);
   // The pair's round snapshots go with it.

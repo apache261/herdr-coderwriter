@@ -16,6 +16,7 @@ import { Models } from "./models.js";
 import { Tests } from "./tests.js";
 import { I, ROLE_COLOR, known, refreshKnown, agentFor } from "./agents.js";
 import { NewMenu, NewPair, NEW_PAIR, openNewPair } from "./newpair.js";
+import { NewReview, ReviewFocus, NEW_REVIEW, REVIEW_FOCUS_REQ, openNewReview } from "./reviewdlg.js";
 import { Audit, AUDIT_REQ } from "./audits.js";
 import { Plan, PLAN_REQ } from "./plan.js";
 import { Handover, HANDOVER_REQ } from "./handover.js";
@@ -36,7 +37,11 @@ class Bar {
         const c = await nextCommand();
         const p = this.current();
         if (c === "start" || c === "task" || c === "new") openNewPair(); // the dialog holds every setting
+        else if (c === "review-new") openNewReview();
         else if (c === "newpair") { const req = shared(NEW_PAIR); setShared(NEW_PAIR, null); if (req) this.start(cx, req); }
+        else if (c === "newreview") { const req = shared(NEW_REVIEW); setShared(NEW_REVIEW, null); if (req) this.startReview(cx, req); }
+        else if (c === "reviewfocus") { const req = shared(REVIEW_FOCUS_REQ); setShared(REVIEW_FOCUS_REQ, null); if (req) P.reviewWithFocus(req.tab, req.checks); }
+        else if (c === "rereview" && p) P.rereviewPr(p.tab);
         else if (c === "plan") {
           const req = shared(PLAN_REQ); setShared(PLAN_REQ, null);
           if (req?.action === "approve") P.approvePlan(req.tab);
@@ -111,6 +116,73 @@ class Bar {
         cx.notify();
         await P.start({ space, folder, sourceFolder, task, constraints, writer: w, reviewer: r, tester: tt, pm, docs, max: pr.max, auto: pr.auto && Boolean(task),
           oneShot: Boolean(pr.oneShot && !pr.team), lens: Boolean(pr.lens), team: Boolean(pr.team), worktree, turnLimit: pr.turnLimit ?? 30 });
+      } catch (e) {
+        notify({ title: "coderwriter", body: String(e.message ?? e), level: "error" });
+      }
+      this.starting = false;
+      cx.notify();
+    });
+  }
+
+  startReview(cx, req) {
+    if (this.starting) return;
+    const pr = P.prefs();
+    let folder = req.folder || this.autoFolder();
+    this.starting = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const active = this.space();
+        let space = (!req.worktree && spaces().find((s) => (s.machine ?? null) === (active?.machine ?? null) && P.normPath(s.folder) === P.normPath(folder)))
+          ?? active ?? await P.openSpace(folder);
+        let list = known(space.machine);
+        try { list = await refreshKnown(space.machine); } catch { /* use cached */ }
+        const r1 = agentFor(pr.reviewer, list, "reviewer");
+        const r2 = req.dual ? agentFor(pr.reviewer2, list, "reviewer2") : null;
+        for (const [role, a, key] of [["Reviewer 1", r1, pr.reviewer], ...(r2 ? [["Reviewer 2", r2, pr.reviewer2]] : [])]) {
+          if (P.isCustom(key) && !a.custom) throw new Error(`${role}'s model was removed: pick another`);
+          if (a?.cmd && !a.command) throw new Error(`${role}'s command is empty: type it in New review…`);
+          if (!a || !a.installed) throw new Error(a?.custom ? `${role}'s model ${a.name} runs through Codex, which is not installed` : `${role} (${key}) is not installed`);
+        }
+        const parsed = P.parsePrInput(req.targetRaw ?? "");
+        if (parsed.mode === "invalid") throw new Error(parsed.error);
+        const machine = space.machine ?? null;
+        let ghPr = null;
+        if (parsed.mode === "pr") {
+          ghPr = await P.fetchGitHubPr(folder, machine, parsed.prRef);
+        }
+        const sourceFolder = folder;
+        const base = (req.base ?? "").trim() || ghPr?.baseRefName || "";
+        let worktree = null;
+        let headSha = ghPr?.headRefOid ?? null;
+        let baseSha = ghPr?.baseRefOid ?? null;
+        if (req.worktree && (parsed.mode === "pr" || parsed.mode === "branch")) {
+          worktree = await P.makeReviewWorktree(folder, machine, { pr: ghPr, ref: parsed.ref ?? "", base });
+          folder = worktree.path;
+          headSha = worktree.headSha ?? headSha;
+          baseSha = worktree.baseSha ?? baseSha;
+          space = await P.openSpace(folder, machine);
+        } else if (parsed.mode === "pr" || parsed.mode === "branch") {
+          const refs = await P.resolveReviewRefs(folder, machine, { pr: ghPr, ref: parsed.ref ?? "", base });
+          headSha = refs.headSha ?? headSha;
+          baseSha = refs.baseSha ?? baseSha;
+        }
+        const reviewTarget = {
+          mode: parsed.mode,
+          pr: ghPr,
+          ref: parsed.ref ?? "",
+          range: parsed.range ?? "",
+          base,
+          headSha,
+          baseSha,
+          lastReviewedSha: headSha,
+        };
+        this.starting = false;
+        cx.notify();
+        await P.startReview({
+          space, folder, sourceFolder, reviewer: r1, reviewer2: r2, dual: Boolean(req.dual),
+          reviewTarget, reviewChecks: req.checks, worktree, turnLimit: pr.turnLimit ?? 30,
+        });
       } catch (e) {
         notify({ title: "coderwriter", body: String(e.message ?? e), level: "error" });
       }
@@ -263,9 +335,23 @@ class Bar {
     const busy = p ? P.isBusy(p.tab) : false;
     const sep = () => div().w(1).h(22).flex_none().bg(t.border);
 
-    // A pair or team tab: its own controls, the full width. Any other tab: the buttons that
-    // start one (the dialog holds every setting: agents, folder, task, rounds, flags).
-    const body = p ? h_flex().flex_1().min_w(0).gap(6).items_center()
+    // A review, pair, or team tab: its own controls, the full width. Any other tab: the
+    // buttons that start one (the dialogs hold every setting).
+    const prObj = p?.kind === "review" ? p.reviewTarget?.pr : null;
+    const body = p?.kind === "review" ? h_flex().flex_1().min_w(0).gap(6).items_center()
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+        .when(busy, (el) => el.child(svg(I("spinner")).size(12).flex_none().text_color(t.working).spin(900)))
+        .when(Boolean(prObj), (el) => div().flex_none().px(7).h(20).flex().items_center().rounded(6).bg(t.accent + "22").text_color(t.accent).text_size(11).font_semibold().child(`PR #${prObj.number}`))
+        .when(Boolean(p.dual), (el) => div().flex_none().px(7).h(20).flex().items_center().rounded(6).bg(t[ROLE_COLOR.reviewer2] + "22").text_color(t[ROLE_COLOR.reviewer2]).text_size(11).font_semibold().child("Dual"))
+        .child(div().min_w(0).truncate().text_size(11.8).text_color(t.muted).child(p.note ?? "")))
+      .child(this.verdictPill(t, p) ?? div())
+      .child(this.testsChip(t, p))
+      .child(this.button(t, "rev-focus", "glasses", "Focus…", () => P.askReviewFocus(p.tab), { primary: true, enabled: !busy }))
+      .child(this.button(t, "rev-rerun", "repeat", prObj ? "Re-review PR" : "Re-review", () => P.rereviewPr(p.tab), { enabled: !busy }))
+      .child(this.button(t, "audit", "shield", "Audit", () => P.askAudit(p.tab), { enabled: !busy }))
+      .when(Boolean(prObj?.url), (el) => el.child(this.button(t, "rev-open-pr", "arrow-right", "GitHub", (cx) => cx.open_url(prObj.url))))
+      .child(this.button(t, "stop", "stop", "Stop", () => P.stop(p.tab), { enabled: busy }))
+      : p ? h_flex().flex_1().min_w(0).gap(6).items_center()
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .when(busy, (el) => el.child(svg(I("spinner")).size(12).flex_none().text_color(t.working).spin(900)))
         .child(div().min_w(0).truncate().text_size(11.8).text_color(t.muted).child(p.note ?? "")))
@@ -283,7 +369,8 @@ class Bar {
       .child(this.button(t, "stop", "stop", "Stop", () => P.stop(p.tab), { enabled: busy || Boolean(p.auto) }))
       : h_flex().flex_1().min_w(0).gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().text_size(11.8).text_color(t.dim)
-          .child(this.starting ? "Starting…" : "No pair or team in this tab"))
+          .child(this.starting ? "Starting…" : "No pair, team, or review in this tab"))
+        .child(this.button(t, "new-review", "search", "New review…", () => openNewReview(), { enabled: !this.starting }))
         .child(this.button(t, "new-pair", "plus", "New pair…", () => { P.setPrefs({ team: false }); openNewPair(); }, { enabled: !this.starting }))
         .child(this.button(t, "new-team", "plus", "New team…", () => { P.setPrefs({ team: true }); openNewPair(); }, { primary: true, enabled: !this.starting }));
 
@@ -318,7 +405,8 @@ export default class CoderWriter extends View {
     const role = props()?.role;
     this.inner = role === "reviews" ? new Reviews() : role === "usage" ? new Usage()
       : role === "launch" ? new Launch() : role === "models" ? new Models() : role === "tests" ? new Tests()
-      : role === "new" ? new NewMenu() : role === "newpair" ? new NewPair() : role === "audit" ? new Audit() : role === "plan" ? new Plan() : role === "handover" ? new Handover() : new Bar();
+      : role === "new" ? new NewMenu() : role === "newpair" ? new NewPair() : role === "newreview" ? new NewReview()
+      : role === "reviewfocus" ? new ReviewFocus() : role === "audit" ? new Audit() : role === "plan" ? new Plan() : role === "handover" ? new Handover() : new Bar();
     this.inner.init(initProps, cx);
   }
   render(cx) { return this.inner.render(cx); }

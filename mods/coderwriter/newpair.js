@@ -9,6 +9,7 @@ import { theme, spaces, panes, focused, openOverlay, closeOverlay, props, pickFo
 import * as P from "./pair.js";
 import { isDangerous } from "./launch.js";
 import { I, ROLE_COLOR, tilde, agentIcon, known, refreshKnown, agentFor, allAgents, riskyCommand } from "./agents.js";
+import { openNewReview } from "./reviewdlg.js";
 
 export const NEW_PAIR = "coderwriter.newPairRequest";
 
@@ -35,7 +36,9 @@ export class NewMenu {
     const pr = P.prefs(), list = known(activeSpace()?.machine ?? null);
     const w = agentFor(pr.writer, list, "writer"), r = agentFor(pr.reviewer, list, "reviewer");
     return v_flex().size_full().bg(t.popover).p(5).gap(1).text_size(12.8)
-      .child(div().px(9).pt(4).pb(4).text_size(11).text_color(t.dim).child("Pair coding"))
+      .child(div().px(9).pt(4).pb(4).text_size(11).text_color(t.dim).child("Code review & pairing"))
+      .child(this.row(t, "new-review", svg(I("search")).size(14).text_color(t[ROLE_COLOR.reviewer]), "New review…", pr.reviewDual ? "GitHub PR · dual" : "GitHub PR / branch",
+        () => openNewReview()))
       .child(this.row(t, "new-pair", svg(I("pen")).size(14).text_color(t[ROLE_COLOR.writer]), "New pair…", `${shortName(w)} → ${shortName(r)}`,
         () => { P.setPrefs({ team: false }); openNewPair(); }))
       .child(this.row(t, "new-team", svg(I("list")).size(14).text_color(t[ROLE_COLOR.pm]), "New team…", "PM, coder, tester, reviewer",

@@ -11,6 +11,7 @@ import { panes, props, run, theme, home, layout, terminals, shared } from "herdr
 const ROLE = {
   writer: { label: "WRITER", icon: "mods/coderwriter/icons/pen.svg", color: "ansi4" },
   reviewer: { label: "REVIEWER", icon: "mods/coderwriter/icons/search.svg", color: "ansi5" },
+  reviewer2: { label: "REVIEWER 2", icon: "mods/coderwriter/icons/search.svg", color: "ansi6" },
   tester: { label: "TESTER", icon: "mods/coderwriter/icons/flask.svg", color: "ansi3" },
   pm: { label: "PM", icon: "mods/coderwriter/icons/list.svg", color: "ansi6" },
   docs: { label: "DOCS", icon: "mods/coderwriter/icons/book.svg", color: "ansi2" },
@@ -104,11 +105,15 @@ export default class Pane extends View {
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
       .on_click(() => run("pane.focus", { pane }))
       .when(Boolean(role), el => el.child(h_flex().flex_none().gap(5).px(7).h(20).items_center().rounded(5).bg(tint).text_color(t.background)
-        .text_size(10.5).font_bold().child(svg(role.icon).size(11)).child(pair?.kind === "team" && role === ROLE.writer ? "CODER" : role.label)))
+        .text_size(10.5).font_bold().child(svg(role.icon).size(11)).child(
+          pair?.kind === "team" && role === ROLE.writer ? "CODER"
+            : pair?.kind === "review" && pair?.dual && role === ROLE.reviewer ? "REVIEWER 1"
+            : role.label
+        )))
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))
       .child(div().flex_1().truncate().text_color(t.dim).child(folder(p.cwd)))
-      .when(Boolean(role && pair?.round), el => el.child(div().flex_none().text_size(11).text_color(t.muted).child(`round ${pair.round}/${pair.max}`)))
+      .when(Boolean(role && pair?.round), el => el.child(div().flex_none().text_size(11).text_color(t.muted).child(pair?.kind === "review" ? `round ${pair.round}` : `round ${pair.round}/${pair.max}`)))
       .when(Boolean(role), el => el.child(st ? badge(t[st] ?? t.dim, STATUS[st] ?? st, st === "working") : badge(t.dim, "starting", false)))
       .when(!role && st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(!role && st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))

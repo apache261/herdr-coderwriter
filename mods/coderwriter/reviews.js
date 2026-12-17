@@ -4,7 +4,7 @@
 // report, and the PM's plan and report.
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, TextView } from "gpui-base";
-import { theme, spaces, panes, focused, readTextFile, home } from "herdr";
+import { theme, spaces, panes, focused, readTextFile, home, notify } from "herdr";
 import * as P from "./pair.js";
 
 const I = (name) => `mods/coderwriter/icons/${name}.svg`;
@@ -102,16 +102,37 @@ export class Reviews {
     const label = { approved: "Approved", changes: "Changes requested", unknown: "No verdict" };
     const current = this.rounds.find((r) => r.n === this.selected) ?? this.rounds[this.rounds.length - 1] ?? null;
 
+    const isReview = pair?.kind === "review";
+    const subline = !pair ? tilde(folder ?? "No folder")
+      : isReview ? `${pair.dual ? `${pair.reviewer?.name ?? "R1"} + ${pair.reviewer2?.name ?? "R2"}` : (pair.reviewer?.name ?? "Reviewer")} · ${pair.reviewTarget?.pr ? `PR #${pair.reviewTarget.pr.number}` : (pair.reviewTarget?.range || pair.reviewTarget?.ref || "uncommitted")} · round ${pair.round ?? 0}`
+      : `${pair.writer?.name ?? "Writer"} → ${pair.reviewer?.name ?? "Reviewer"} · round ${pair.round ?? 0}/${pair.max}`;
+    const copyText = () => {
+      const v = this.view || "summary";
+      const raw = v === "summary" ? current?.text : (this.extra[this.viewKey(v, current?.n ?? 0)] ?? current?.text);
+      if (!raw) return null;
+      return isReview && v === "summary" ? P.formatForGitHub(raw, pair, current?.n) : raw;
+    };
+
     const header = v_flex().flex_none().gap(4).px(12).pt(10).pb(8).border_b(1).border_color(t.border)
       .child(h_flex().gap(7).items_center()
         .child(svg(I("search")).size(14).text_color(t.ansi5))
         .child(div().flex_1().text_size(13).font_semibold().text_color(t.foreground).child("Reviews"))
+        .when(Boolean(current), (el) => el.child(h_flex().id("rv-copy").h(22).px(7).gap(4).items_center().rounded(5)
+          .border_1().border_color(t.border).bg(t.background).text_size(11).text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .tooltip("Copy formatted Markdown for GitHub PR comments")
+          .on_click((_e, cx) => {
+            const md = copyText();
+            if (!md) return;
+            cx.write_to_clipboard(md);
+            notify({ title: "coderwriter", body: "Copied review Markdown to clipboard", level: "info" });
+          })
+          .child("Copy MD")))
         .child(div().id("rv-refresh").size(22).flex().items_center().justify_center().rounded(5).text_color(t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.refresh(cx))
           .child(svg(I("repeat")).size(12))))
-      .child(div().text_size(11.3).text_color(t.dim).truncate()
-        .child(pair ? `${pair.writer?.name ?? "Writer"} → ${pair.reviewer?.name ?? "Reviewer"} · round ${pair.round ?? 0}/${pair.max}` : tilde(folder ?? "No folder")))
+      .child(div().text_size(11.3).text_color(t.dim).truncate().child(subline))
       .when(Boolean(pair?.note), (el) => el.child(h_flex().gap(6).items_center().text_size(11.3).text_color(t.muted)
         .when(P.isBusy(pair.tab), (el) => el.child(svg(I("spinner")).size(11).flex_none().text_color(t.working).spin(900)))
         .child(div().truncate().child(pair.note))));
@@ -162,10 +183,18 @@ export class Reviews {
     const prev = current ? this.rounds.find((r) => r.n === current.n - 1) : null;
     const repeats = current && prev && current.verdict === "changes" ? P.repeatedFindings(prev.text, current.text) : [];
 
-    // A team: which report of the round to show, and the PM's plan and report.
+    // A team or review tab: which report of the round to show, and the PM's plan and report.
     const team = pair?.kind === "team";
     const stageIds = (pair?.stages ?? []).filter((id) => id !== "tests" || (current && this.names.has(`tests-${current.n}.txt`)));
-    const views = !team ? (this.names.has("handover.md") ? [...(current ? [["summary", "Summary"]] : []), ["handover", "Handover"]] : []) : [
+    const reviewStageLabel = (id) => {
+      if (id === "tests") return "Tests";
+      const [who, kind] = id.split("-");
+      const k = kind === "security" ? "Security" : "Quality";
+      return pair?.dual ? `${who.toUpperCase()} ${k}` : k;
+    };
+    const revStageIds = isReview ? ((current && pair?.reviewStagesByRound?.[current.n]) ?? pair?.reviewStages ?? []).filter((id) => id !== "tests" || (current && this.names.has(`tests-${current.n}.txt`))) : [];
+    const views = isReview ? (current ? [["summary", "Summary"], ...revStageIds.map((id) => [id, reviewStageLabel(id)])] : [])
+      : !team ? (this.names.has("handover.md") ? [...(current ? [["summary", "Summary"]] : []), ["handover", "Handover"]] : []) : [
       ...(current ? [["summary", "Summary"], ["coder", "Coder notes"], ...stageIds.map((id) => [id, P.STAGES[id]?.name ?? id])] : []),
       ...(this.names.has("plan.md") ? [["plan", "Plan"]] : []), ...(this.names.has("docs.md") ? [["docs", "Docs"]] : []),
       ...(this.names.has("report.md") ? [["report", "Report"]] : []), ...(this.names.has("handover.md") ? [["handover", "Handover"]] : []),
@@ -190,13 +219,15 @@ export class Reviews {
     else if (["plan", "report", "docs", "handover"].includes(view)) content = div().id("rv-body").flex_1().min_h(0).overflow_y_scrollbar()
       .child(div().px(12).py(10).text_size(12.5).text_color(t.foreground).child(TextView.markdown(`rv-${view}`, otherText).selectable(true)));
     else if (!current) content = empty(this.loading ? "Looking for reviews…" : "No reviews yet",
-      pair ? "Press Review in the bar above once the writer is done." : "Start a writer/reviewer pair from the bar above; each review round shows here.");
+      isReview ? "Reviewers are checking the diff. Use Focus… or Re-review in the bar above anytime."
+        : pair ? "Press Review in the bar above once the writer is done."
+        : "Start a review, pair, or team from the bar above; each review round shows here.");
     else content = v_flex().flex_1().min_h(0)
       .child(h_flex().flex_none().px(12).pt(9).pb(3).gap(8).items_center()
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`Round ${current.n}${pair?.audits?.[current.n] ? " · audit" : ""}`))
         .child(div().px(7).h(18).flex().items_center().rounded(5).bg(color[current.verdict] + "26").text_color(color[current.verdict]).text_size(11).font_semibold().child(label[current.verdict]))
         .child(div().flex_1())
-        .when(Boolean(cps[current.n]), (el) => el.child(restoreButton(current.n, `Restore round ${current.n}`))))
+        .when(Boolean(cps[current.n]) && !isReview, (el) => el.child(restoreButton(current.n, `Restore round ${current.n}`))))
       .when(repeats.length > 0, (el) => el.child(v_flex().flex_none().mx(12).mt(5).mb(2).px(9).py(6).gap(3).rounded(6)
         .bg(t.blocked + "14").border_1().border_color(t.blocked + "55").text_size(11.5)
         .child(h_flex().gap(6).items_center().text_color(t.blocked).font_semibold()
@@ -212,7 +243,7 @@ export class Reviews {
       .when(Boolean(undoBar), (el) => el.child(undoBar))
       .when(Boolean(chips), (el) => el.child(chips))
       .when(Boolean(viewChips), (el) => el.child(viewChips))
-      .when(Boolean(cps[0]) && !pair?.undo, (el) => el.child(h_flex().flex_none().px(10).pt(7).gap(6).items_center()
+      .when(Boolean(cps[0]) && !pair?.undo && !isReview, (el) => el.child(h_flex().flex_none().px(10).pt(7).gap(6).items_center()
         .child(div().flex_1().text_size(11.3).text_color(t.dim).child("Snapshots are kept each round"))
         .child(restoreButton(0, "Restore the start"))))
       .child(content);
