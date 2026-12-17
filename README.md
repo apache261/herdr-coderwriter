@@ -33,18 +33,25 @@ Built for reviewing fellow developers' code without spinning up a writer agent:
   `gh pr list`, or accepts any PR `#`, GitHub PR URL, local branch, git range (`main...feat`,
   `HEAD~3..HEAD`), or uncommitted diff. With **Worktree** on, PRs and branches are checked out
   detached in a worktree so your own working copy is never touched.
-- **Single or Dual mode**: toggle **Dual mode** to run two reviewers (e.g., Claude Opus + Codex)
-  side by side in parallel on the same diff. The combined summary surfaces **Consensus** findings
-  flagged independently by both reviewers alongside each reviewer's Quality and Security reports.
+- **Single or Dual mode (consolidated decision)**: toggle **Dual mode** to run two reviewers
+  (e.g., Claude Opus + Codex) side by side in parallel on the same diff. Their verdicts and
+  findings are **consolidated** into a single **PASS / FAIL / INCOMPLETE** indicator, Dual
+  agreement status (unanimous vs split), deduplicated inline comments with consensus/reviewer
+  badges, and GitHub `suggestion` code fixes.
 - **Custom Quality & Security focus**: toggle built-in **Quality** and **Security** checks, type
   your own Quality / Security instructions (or click quick preset chips like *Edge cases*,
   *Breaking changes*, *Auth / RBAC*, *Tenant isolation*, *Perf / N+1*), and optionally add
   **Ponytail** (`ponytail-review`) and/or **Cloudflare** (`security-audit`) skills on top.
   Click **Focus…** in the bar anytime to run another targeted Quality or Security round without
   starting over.
-- **Re-review & GitHub export**: **Re-review PR** fetches new commits from the PR and reviews the
-  incremental diff (`lastReviewedSha..newHeadSha`), **GitHub** opens the PR in your browser, and
-  **Copy MD** in the Reviews panel copies clean Markdown ready to paste into a GitHub PR review.
+- **Manual or Auto GitHub push (never merges to main)**: choose **Manual push** (check/uncheck
+  individual inline comments, pick `Comment` / `Request changes` / `Approve`, and click **Push to
+  GH**) or **Auto-push** (publishes the consolidated review + inline diff comments automatically
+  when a round finishes). Reviews address the PR author (`@author`) in a natural, technical tone
+  with one-click GitHub `suggestion` blocks where verified. Optional **Auto-approve on pass**
+  submits `APPROVE` only when all checks are complete and pass—incomplete or failing reviews can
+  never approve, and `coderwriter` **never merges to main**. **Re-review PR** fetches new commits
+  for incremental review (`lastReviewedSha..newHeadSha`), and **Copy MD** copies clean Markdown.
 
 ## Pair
 

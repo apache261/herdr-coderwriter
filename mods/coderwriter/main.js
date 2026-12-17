@@ -181,7 +181,7 @@ class Bar {
         cx.notify();
         await P.startReview({
           space, folder, sourceFolder, reviewer: r1, reviewer2: r2, dual: Boolean(req.dual),
-          reviewTarget, reviewChecks: req.checks, worktree, turnLimit: pr.turnLimit ?? 30,
+          reviewTarget, reviewChecks: req.checks, ghPublish: req.ghPublish, worktree, turnLimit: pr.turnLimit ?? 30,
         });
       } catch (e) {
         notify({ title: "coderwriter", body: String(e.message ?? e), level: "error" });
@@ -323,8 +323,26 @@ class Bar {
   }
 
   verdictPill(t, p) {
-    if (!p?.verdict) return null;
-    const map = { approved: ["Approved", t.done ?? t.ansi2], changes: ["Changes requested", t.blocked], missing: ["No review file", t.dim], unknown: ["No verdict", t.dim] };
+    if (!p) return null;
+    if (p.kind === "review" && (p.reviewDecision || p.verdict)) {
+      const dec = p.reviewDecision;
+      const status = dec?.status ?? (p.verdict === "approved" ? "pass" : p.verdict === "incomplete" ? "incomplete" : p.verdict === "changes" ? "fail" : "unknown");
+      const ok = t.done ?? t.ansi2;
+      const map = {
+        pass: ["PASS", ok, "check"],
+        fail: ["FAIL · Changes", t.blocked, "x"],
+        incomplete: ["INCOMPLETE", t.working, "alert"],
+        unknown: ["No verdict", t.dim, "alert"],
+      };
+      const [label, color, icon] = map[status] ?? map.unknown;
+      const tip = dec?.summaryLine ? `${dec.summaryLine}${dec.canApprove ? " · Ready to approve (never merges)" : " · Approval blocked"}` : label;
+      return h_flex().flex_none().px(8).h(20).gap(4).items_center().rounded(6).bg(color + "26").text_color(color).text_size(11.3).font_semibold()
+        .tooltip(tip)
+        .child(svg(I(icon)).size(11))
+        .child(label);
+    }
+    if (!p.verdict) return null;
+    const map = { approved: ["Approved", t.done ?? t.ansi2], changes: ["Changes requested", t.blocked], incomplete: ["Incomplete", t.working], missing: ["No review file", t.dim], unknown: ["No verdict", t.dim] };
     const [label, color] = map[p.verdict] ?? map.unknown;
     return div().flex_none().px(8).h(20).flex().items_center().rounded(6).bg(color + "26").text_color(color).text_size(11.3).font_semibold().child(label);
   }
@@ -338,6 +356,9 @@ class Bar {
     // A review, pair, or team tab: its own controls, the full width. Any other tab: the
     // buttons that start one (the dialogs hold every setting).
     const prObj = p?.kind === "review" ? p.reviewTarget?.pr : null;
+    const ghMode = p?.ghPublish?.mode === "auto" ? "auto" : "manual";
+    const ghAutoApprove = Boolean(p?.ghPublish?.autoApprove);
+    const ghPub = prObj && p?.round ? p.ghPublished?.[p.round] : null;
     const body = p?.kind === "review" ? h_flex().flex_1().min_w(0).gap(6).items_center()
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .when(busy, (el) => el.child(svg(I("spinner")).size(12).flex_none().text_color(t.working).spin(900)))
@@ -345,6 +366,20 @@ class Bar {
         .when(Boolean(p.dual), (el) => div().flex_none().px(7).h(20).flex().items_center().rounded(6).bg(t[ROLE_COLOR.reviewer2] + "22").text_color(t[ROLE_COLOR.reviewer2]).text_size(11).font_semibold().child("Dual"))
         .child(div().min_w(0).truncate().text_size(11.8).text_color(t.muted).child(p.note ?? "")))
       .child(this.verdictPill(t, p) ?? div())
+      .when(Boolean(prObj), (el) => el.child(this.chip(t, "rev-gh-mode", [
+        svg(I(ghMode === "auto" ? "repeat" : "pen")).size(12).text_color(ghMode === "auto" ? t.accent : t.dim),
+        div().child(ghMode === "auto" ? "GH: Auto" : "GH: Manual"),
+      ], () => P.setReviewGhPublish(p.tab, { mode: ghMode === "auto" ? "manual" : "auto" }), {
+        active: ghMode === "auto",
+        tip: `GitHub push mode: ${ghMode === "auto" ? "Auto-push on completion" : "Manual push from Reviews panel"}${ghAutoApprove ? " · Auto-approve on complete pass" : " · Comment/Request changes only"} (never merges to main). Click to switch.`,
+      })))
+      .when(Boolean(ghPub), (el) => el.child(h_flex().id("rev-gh-pushed").flex_none().px(7).h(20).gap(4).items_center().rounded(6)
+        .bg((t.done ?? t.ansi2) + "22").text_color(t.done ?? t.ansi2).text_size(10.8).font_semibold()
+        .cursor_pointer().hover((s) => s.opacity(0.85))
+        .tooltip(`Pushed round ${ghPub.round} to GitHub (${ghPub.event}${ghPub.inlineCount ? `, ${ghPub.inlineCount} inline` : ""}). Click to open.`)
+        .on_click((_e, cx) => { if (ghPub.url) cx.open_url(ghPub.url); })
+        .child(svg(I("check")).size(10))
+        .child("Pushed")))
       .child(this.testsChip(t, p))
       .child(this.button(t, "rev-focus", "glasses", "Focus…", () => P.askReviewFocus(p.tab), { primary: true, enabled: !busy }))
       .child(this.button(t, "rev-rerun", "repeat", prObj ? "Re-review PR" : "Re-review", () => P.rereviewPr(p.tab), { enabled: !busy }))

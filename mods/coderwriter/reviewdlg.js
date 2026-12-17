@@ -165,6 +165,10 @@ export class NewReview {
       pickedPr: this.pickedPr,
       worktree: useWt,
       dual: Boolean(pr.reviewDual),
+      ghPublish: {
+        mode: pr.reviewGhPush === "auto" ? "auto" : "manual",
+        autoApprove: Boolean(pr.reviewAutoApprove),
+      },
       checks: {
         quality: Boolean(pr.reviewQuality),
         security: Boolean(pr.reviewSecurity),
@@ -344,6 +348,23 @@ export class NewReview {
             .child(presetRow(t, "nr-sp", SECURITY_PRESETS, this.securityInput, () => {
               P.setPrefs({ reviewSecurity: true, reviewSecurityFocus: this.securityInput.value() });
             }))))
+
+        // GitHub publishing options (Manual vs Auto-push, optional Auto-approve — never merges)
+        .child(v_flex().gap(5).p(10).rounded(8).border_1().border_color(t.border).bg(t.background + "66")
+          .child(h_flex().flex_wrap().gap(6).items_center()
+            .child(this.label(t, "GitHub comments"))
+            .child(chipToggle(t, "nr-gh-manual", "pen", "Manual push", (pr.reviewGhPush ?? "manual") !== "auto",
+              (_e, cx) => { P.setPrefs({ reviewGhPush: "manual" }); cx.notify(); },
+              { tip: "Review and pick inline comments in the Reviews panel before pushing to GitHub" }))
+            .child(chipToggle(t, "nr-gh-auto", "arrow-right", "Auto-push", pr.reviewGhPush === "auto",
+              (_e, cx) => { P.setPrefs({ reviewGhPush: "auto" }); cx.notify(); },
+              { tip: "Automatically publish the consolidated review & inline comments to the PR when checks finish" }))
+            .child(div().flex_1())
+            .child(chipToggle(t, "nr-gh-approve", "check", "Auto-approve on pass", Boolean(pr.reviewAutoApprove),
+              (_e, cx) => { P.setPrefs({ reviewAutoApprove: !pr.reviewAutoApprove }); cx.notify(); },
+              { tip: "Only when complete and all checks pass: submit GitHub APPROVE (never merges to main). Off = COMMENT only." })))
+          .child(div().text_size(10.8).text_color(t.dim)
+            .child("Mentions @author naturally with inline code suggestions. Incomplete or failing reviews never approve — and never merge to main.")))
 
         // Reviewers (Single or Dual)
         .child(v_flex().gap(5)

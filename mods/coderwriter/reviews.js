@@ -12,8 +12,8 @@ const tilde = (path) => P.tildePath(path, home());
 const join = P.joinPath;
 
 function verdictOf(text) {
-  const m = /VERDICT:\s*(APPROVED|CHANGES[_ ]REQUESTED)/i.exec(text ?? "");
-  return !m ? "unknown" : /^APPROVED$/i.test(m[1]) ? "approved" : "changes";
+  const m = /VERDICT:\s*(APPROVED|CHANGES[_ ]REQUESTED|INCOMPLETE)/i.exec(text ?? "");
+  return !m ? "unknown" : /^APPROVED$/i.test(m[1]) ? "approved" : /^INCOMPLETE$/i.test(m[1]) ? "incomplete" : "changes";
 }
 
 export class Reviews {
@@ -26,7 +26,9 @@ export class Reviews {
     this.view = "summary"; // a team's view: summary, coder, a stage id, plan or report (or "comments" in review mode)
     this.extra = {};       // "<round>:<view>" → that file's text (null: not written)
     this.names = new Set(); // what .coderwriter/ holds
-    this.toggled = {};     // "<round>:<commentId>" → boolean override for Copy MD selection
+    this.toggled = {};     // "<round>:<commentId>" → boolean override for Copy MD / GitHub push selection
+    this.ghEvent = {};     // "<round>" → "COMMENT" | "REQUEST_CHANGES" | "APPROVE"
+    this.pushing = false;  // true while pushing a review to GitHub
     this.refresh(cx);
     cx.timer.every(5000, (cx) => this.refresh(cx));
   }
@@ -45,7 +47,7 @@ export class Reviews {
     if (this.loading) return;
     const { folder, on } = this.where();
     const key = JSON.stringify([folder, on]);
-    if (key !== this.key) { this.key = key; this.rounds = []; this.selected = null; this.view = "summary"; this.extra = {}; this.toggled = {}; }
+    if (key !== this.key) { this.key = key; this.rounds = []; this.selected = null; this.view = "summary"; this.extra = {}; this.toggled = {}; this.ghEvent = {}; }
     if (!folder) { cx.notify(); return; }
     this.loading = true;
     cx.spawn(async (cx) => {
@@ -99,13 +101,24 @@ export class Reviews {
     const { pair, folder } = this.where();
     const key = JSON.stringify([folder, pair?.machine ?? spaces().find((s) => s.active)?.machine ?? null]);
     if (key !== this.key && !this.loading) this.refresh(cx);
-    const color = { approved: t.ansi2, changes: t.blocked, unknown: t.dim };
-    const label = { approved: "Approved", changes: "Changes requested", unknown: "No verdict" };
+    const color = { approved: t.done ?? t.ansi2, changes: t.blocked, incomplete: t.working, unknown: t.dim };
+    const label = { approved: "PASS", changes: "FAIL · Changes requested", incomplete: "INCOMPLETE", unknown: "No verdict" };
     const current = this.rounds.find((r) => r.n === this.selected) ?? this.rounds[this.rounds.length - 1] ?? null;
 
     const isReview = pair?.kind === "review";
+    const prObj = isReview ? pair.reviewTarget?.pr : null;
+    const decision = isReview && current ? (pair.reviewDecisions?.[current.n] ?? (current.n === pair.round ? pair.reviewDecision : null)) : null;
+    const decStatus = decision?.status ?? (current?.verdict === "approved" ? "pass" : current?.verdict === "incomplete" ? "incomplete" : current?.verdict === "changes" ? "fail" : "unknown");
+    const canApprove = decision ? Boolean(decision.canApprove) : current?.verdict === "approved";
+    const ghPub = isReview && current ? pair.ghPublished?.[current.n] : null;
+    const defaultGhEvent = canApprove
+      ? (pair?.ghPublish?.autoApprove ? "APPROVE" : "COMMENT")
+      : decStatus === "fail" ? "REQUEST_CHANGES" : "COMMENT";
+    let chosenEvent = current ? (this.ghEvent[current.n] ?? defaultGhEvent) : "COMMENT";
+    if (chosenEvent === "APPROVE" && !canApprove) chosenEvent = "COMMENT";
+
     const subline = !pair ? tilde(folder ?? "No folder")
-      : isReview ? `${pair.dual ? `${pair.reviewer?.name ?? "R1"} + ${pair.reviewer2?.name ?? "R2"}` : (pair.reviewer?.name ?? "Reviewer")} · ${pair.reviewTarget?.pr ? `PR #${pair.reviewTarget.pr.number}` : (pair.reviewTarget?.range || pair.reviewTarget?.ref || "uncommitted")} · round ${pair.round ?? 0}`
+      : isReview ? `${pair.dual ? `${pair.reviewer?.name ?? "R1"} + ${pair.reviewer2?.name ?? "R2"}` : (pair.reviewer?.name ?? "Reviewer")} · ${prObj ? `PR #${prObj.number}${prObj.author?.login ? ` (@${prObj.author.login})` : ""}` : (pair.reviewTarget?.range || pair.reviewTarget?.ref || "uncommitted")} · round ${pair.round ?? 0}`
       : `${pair.writer?.name ?? "Writer"} → ${pair.reviewer?.name ?? "Reviewer"} · round ${pair.round ?? 0}/${pair.max}`;
     const comments = isReview && current ? P.extractReviewComments(current.text) : [];
     const hasNonNit = comments.some((c) => c.severity !== "nit");
@@ -123,6 +136,24 @@ export class Reviews {
       }
       const raw = v === "summary" ? current?.text : (this.extra[this.viewKey(v, current?.n ?? 0)] ?? current?.text);
       return raw || null;
+    };
+    const pushToGitHub = (cx) => {
+      if (!prObj || !current || this.pushing || busy) return;
+      this.pushing = true;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          await P.publishPrReview(pair.tab, current.n, {
+            selectedIds: comments.length ? checkedIds : null,
+            event: chosenEvent,
+            auto: false,
+          });
+        } catch (e) {
+          notify({ title: `coderwriter: push to PR #${prObj.number} failed`, body: String(e.message ?? e), level: "error" });
+        }
+        this.pushing = false;
+        cx.notify();
+      });
     };
 
     const header = v_flex().flex_none().gap(4).px(12).pt(10).pb(8).border_b(1).border_color(t.border)
@@ -231,18 +262,23 @@ export class Reviews {
     const commentsBody = () => {
       if (!comments.length) {
         return v_flex().gap(8).px(12).py(14)
-          .child(div().text_size(12.3).text_color(t.muted).child("No inline findings — looks clean."))
+          .child(div().text_size(12.3).text_color(t.muted).child(decStatus === "incomplete"
+            ? "No inline findings extracted, but the review is incomplete."
+            : "No inline findings — looks clean and ready to go."))
           .child(h_flex().id("rv-copy-lgtm").h(26).px(9).gap(5).items_center().flex_none().rounded(6)
             .border_1().border_color(t.border).bg(t.raised).text_size(11.5).text_color(t.foreground)
             .cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => {
-              cx.write_to_clipboard("Looks good to me — nothing blocking from my side.\n");
-              notify({ title: "coderwriter", body: "Copied LGTM comment to clipboard", level: "info" });
+              const md = P.formatForGitHub(current.text, pair, current.n, new Set());
+              cx.write_to_clipboard(md);
+              notify({ title: "coderwriter", body: "Copied approval note to clipboard", level: "info" });
             })
-            .child("Copy LGTM"));
+            .child("Copy note"));
       }
       return v_flex().gap(8).px(10).py(8)
-        .child(div().px(2).text_size(11).text_color(t.dim).child("Click Copy on any card to paste onto that line/commit in GitHub, or check items + Copy MD."))
+        .child(div().px(2).text_size(11).text_color(t.dim).child(prObj
+          ? "Check the comments to include, then Push to GH (posts inline line comments & suggestions) or Copy MD."
+          : "Click Copy on any card to paste onto that line/commit in GitHub, or check items + Copy MD."))
         .children(comments.map((c) => {
           const on = isChecked(c);
           const sc = sevColor[c.severity] ?? t.dim;
@@ -259,7 +295,11 @@ export class Reviews {
               .when(Boolean(c.severity), (el) => div().flex_none().px(5).h(17).flex().items_center().rounded(4)
                 .bg(sc + "22").text_size(10.2).font_semibold().text_color(sc).child(c.severity))
               .when(Boolean(c.both), (el) => div().flex_none().px(5).h(17).flex().items_center().rounded(4)
-                .bg(t.ansi2 + "22").text_size(10.2).font_semibold().text_color(t.ansi2).child("both"))
+                .bg((t.done ?? t.ansi2) + "22").text_size(10.2).font_semibold().text_color(t.done ?? t.ansi2).child("both"))
+              .when(Boolean(pair?.dual && !c.both && (c.source === "r1" || c.source === "r2")), (el) => div().flex_none().px(5).h(17).flex().items_center().rounded(4)
+                .bg(t.border + "66").text_size(10).text_color(t.muted).child(c.source.toUpperCase()))
+              .when(Boolean(c.hasSuggestion), (el) => div().flex_none().px(5).h(17).flex().items_center().rounded(4)
+                .bg(t.accent + "22").text_size(10).font_semibold().text_color(t.accent).child("suggestion"))
               .child(div().flex_1())
               .child(h_flex().id(`rv-copy-${current.n}-${c.id}`).h(21).px(7).items_center().flex_none().rounded(5)
                 .border_1().border_color(t.border).bg(t.raised).text_size(10.8).text_color(t.foreground)
@@ -275,6 +315,62 @@ export class Reviews {
         }));
     };
 
+    // Consolidated decision & GitHub publish bar (review mode only, never merges to main).
+    const ghMode = pair?.ghPublish?.mode === "auto" ? "auto" : "manual";
+    const ghAutoApprove = Boolean(pair?.ghPublish?.autoApprove);
+    const eventPill = (ev, lbl, enabled = true, tip = "") => {
+      const on = chosenEvent === ev;
+      return div().id(`rv-ghev-${ev.toLowerCase()}`).h(21).px(7).flex().items_center().flex_none().rounded(5).text_size(10.8)
+        .border_1().border_color(on ? t.accent : t.border).bg(on ? t.selected : t.background)
+        .text_color(enabled ? (on ? t.foreground : t.muted) : t.dim)
+        .when(on, (el) => el.font_semibold())
+        .when(!enabled, (el) => el.opacity(0.45))
+        .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+        .when(Boolean(tip), (el) => el.tooltip(tip))
+        .on_click((_e, cx) => { if (enabled && current) { this.ghEvent[current.n] = ev; cx.notify(); } })
+        .child(lbl);
+    };
+    const decisionBanner = !(isReview && current) ? null : v_flex().flex_none().mx(10).mt(7).mb(2).p(8).gap(6).rounded(7)
+      .border_1().border_color(color[current.verdict] + "66").bg(color[current.verdict] + "12")
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(h_flex().px(7).h(19).gap(4).items_center().flex_none().rounded(5)
+          .bg(color[current.verdict] + "28").text_color(color[current.verdict]).text_size(11).font_semibold()
+          .child(svg(I(decStatus === "pass" ? "check" : decStatus === "fail" ? "x" : "alert")).size(11))
+          .child(decStatus === "pass" ? "PASS" : decStatus === "fail" ? "FAIL" : decStatus === "incomplete" ? "INCOMPLETE" : "NO VERDICT"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.3).text_color(t.foreground)
+          .child(decision?.agreement
+            ? decision.agreement
+            : decStatus === "pass" ? "All checks passed — ready to approve"
+            : decStatus === "fail" ? "Blocking or important findings to address"
+            : "Checks incomplete — approval disabled"))
+        .when(Boolean(ghPub), (el) => h_flex().id("rv-gh-open-pub").px(6).h(18).gap(4).items_center().flex_none().rounded(4)
+          .bg((t.done ?? t.ansi2) + "24").text_color(t.done ?? t.ansi2).text_size(10.5).font_semibold()
+          .cursor_pointer().hover((s) => s.opacity(0.85))
+          .tooltip(`Posted to GitHub (${ghPub.event}${ghPub.inlineCount ? `, ${ghPub.inlineCount} inline` : ""}${ghPub.fallbackNote ? ` · ${ghPub.fallbackNote}` : ""}). Click to open.`)
+          .on_click((_e, cx) => { if (ghPub.url) cx.open_url(ghPub.url); })
+          .child(svg(I("check")).size(10))
+          .child(`Pushed (${ghPub.event})`)))
+      .when(Boolean(prObj), (el) => el.child(v_flex().gap(5).pt(4).border_t(1).border_color(t.border + "88")
+        .child(h_flex().gap(4).items_center().flex_wrap()
+          .child(eventPill("COMMENT", "Comment", true, "Post conversational summary + checked inline comments without formal approval/block"))
+          .child(eventPill("REQUEST_CHANGES", "Request changes", true, "Request changes on GitHub with checked inline comments"))
+          .child(eventPill("APPROVE", "Approve", canApprove, canApprove ? "Approve this PR on GitHub (never merges to main)" : "Disabled: review must be complete and PASS to approve"))
+          .child(div().flex_1())
+          .child(h_flex().id("rv-gh-push").h(23).px(9).gap(5).items_center().flex_none().rounded(6)
+            .border_1().border_color(t.solid).bg(t.solid).text_color(t.solid_foreground).text_size(11.2).font_semibold()
+            .when(this.pushing || busy, (el) => el.opacity(0.5))
+            .when(!this.pushing && !busy, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)))
+            .tooltip(`Push ${chosenEvent} review to PR #${prObj.number}${comments.length ? ` with ${checkedIds.size} selected comment(s)` : ""} (never merges to main)`)
+            .on_click((_e, cx) => pushToGitHub(cx))
+            .when(this.pushing, (el) => el.child(svg(I("spinner")).size(11).spin(900)))
+            .child(this.pushing ? "Pushing…" : ghPub ? "Push again" : `Push to GH${comments.length ? ` (${checkedIds.size})` : ""}`)))
+        .child(h_flex().gap(8).items_center().text_size(10.5).text_color(t.dim)
+          .child(div().flex_1().truncate().child(`Mode: ${ghMode === "auto" ? "Auto-push" : "Manual"} · Auto-approve: ${ghAutoApprove ? "on" : "off"} · Never merges`))
+          .child(div().id("rv-gh-autoapprove").text_color(ghAutoApprove ? t.accent : t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
+            .tooltip("Toggle automatic GitHub APPROVE when a round is complete & passes (never merges)")
+            .on_click(() => P.setReviewGhPublish(pair.tab, { autoApprove: !ghAutoApprove }))
+            .child(ghAutoApprove ? "Auto-approve: ON" : "Auto-approve: OFF")))));
+
     let content;
     if (!folder) content = empty("No folder", "Focus a terminal to see its reviews.");
     else if (["plan", "report", "docs", "handover"].includes(view)) content = div().id("rv-body").flex_1().min_h(0).overflow_y_scrollbar()
@@ -284,11 +380,12 @@ export class Reviews {
         : pair ? "Press Review in the bar above once the writer is done."
         : "Start a review, pair, or team from the bar above; each review round shows here.");
     else content = v_flex().flex_1().min_h(0)
-      .child(h_flex().flex_none().px(12).pt(9).pb(3).gap(8).items_center()
+      .when(Boolean(decisionBanner), (el) => el.child(decisionBanner))
+      .when(!isReview, (el) => el.child(h_flex().flex_none().px(12).pt(9).pb(3).gap(8).items_center()
         .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`Round ${current.n}${pair?.audits?.[current.n] ? " · audit" : ""}`))
         .child(div().px(7).h(18).flex().items_center().rounded(5).bg(color[current.verdict] + "26").text_color(color[current.verdict]).text_size(11).font_semibold().child(label[current.verdict]))
         .child(div().flex_1())
-        .when(Boolean(cps[current.n]) && !isReview, (el) => el.child(restoreButton(current.n, `Restore round ${current.n}`))))
+        .when(Boolean(cps[current.n]), (el) => el.child(restoreButton(current.n, `Restore round ${current.n}`)))))
       .when(repeats.length > 0, (el) => el.child(v_flex().flex_none().mx(12).mt(5).mb(2).px(9).py(6).gap(3).rounded(6)
         .bg(t.blocked + "14").border_1().border_color(t.blocked + "55").text_size(11.5)
         .child(h_flex().gap(6).items_center().text_color(t.blocked).font_semibold()
