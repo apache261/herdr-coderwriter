@@ -23,9 +23,10 @@ export class Reviews {
     this.selected = null; // round number, null: the latest
     this.confirm = null;  // the restore asked for once (a second click does it)
     this.loading = false;
-    this.view = "summary"; // a team's view: summary, coder, a stage id, plan or report
+    this.view = "summary"; // a team's view: summary, coder, a stage id, plan or report (or "comments" in review mode)
     this.extra = {};       // "<round>:<view>" → that file's text (null: not written)
     this.names = new Set(); // what .coderwriter/ holds
+    this.toggled = {};     // "<round>:<commentId>" → boolean override for Copy MD selection
     this.refresh(cx);
     cx.timer.every(5000, (cx) => this.refresh(cx));
   }
@@ -44,7 +45,7 @@ export class Reviews {
     if (this.loading) return;
     const { folder, on } = this.where();
     const key = JSON.stringify([folder, on]);
-    if (key !== this.key) { this.key = key; this.rounds = []; this.selected = null; this.view = "summary"; this.extra = {}; }
+    if (key !== this.key) { this.key = key; this.rounds = []; this.selected = null; this.view = "summary"; this.extra = {}; this.toggled = {}; }
     if (!folder) { cx.notify(); return; }
     this.loading = true;
     cx.spawn(async (cx) => {
@@ -62,7 +63,7 @@ export class Reviews {
           this.rounds = rounds;
           this.names = new Set(entries);
           if (!rounds.length && this.view === "summary" && this.names.has("plan.md")) this.view = "plan"; // a team before its first round
-          if (this.view !== "summary") await this.loadView(folder, opts);
+          if (this.view !== "summary" && this.view !== "comments") await this.loadView(folder, opts);
         }
       } catch { /* folder gone or machine away: keep what we had */ }
       this.loading = false;
@@ -89,7 +90,7 @@ export class Reviews {
   show(view, cx) {
     this.view = view;
     const { folder, on } = this.where();
-    if (view !== "summary" && folder) cx.spawn(async (cx) => { await this.loadView(folder, on ? { on } : {}); cx.notify(); });
+    if (view !== "summary" && view !== "comments" && folder) cx.spawn(async (cx) => { await this.loadView(folder, on ? { on } : {}); cx.notify(); });
     cx.notify();
   }
 
@@ -106,11 +107,22 @@ export class Reviews {
     const subline = !pair ? tilde(folder ?? "No folder")
       : isReview ? `${pair.dual ? `${pair.reviewer?.name ?? "R1"} + ${pair.reviewer2?.name ?? "R2"}` : (pair.reviewer?.name ?? "Reviewer")} · ${pair.reviewTarget?.pr ? `PR #${pair.reviewTarget.pr.number}` : (pair.reviewTarget?.range || pair.reviewTarget?.ref || "uncommitted")} · round ${pair.round ?? 0}`
       : `${pair.writer?.name ?? "Writer"} → ${pair.reviewer?.name ?? "Reviewer"} · round ${pair.round ?? 0}/${pair.max}`;
+    const comments = isReview && current ? P.extractReviewComments(current.text) : [];
+    const hasNonNit = comments.some((c) => c.severity !== "nit");
+    const isChecked = (c) => {
+      const k = `${current?.n}:${c.id}`;
+      return k in this.toggled ? this.toggled[k] : (!hasNonNit || c.severity !== "nit");
+    };
+    const checkedIds = new Set(comments.filter(isChecked).map((c) => c.id));
+    const copyLabel = isReview && comments.length ? `Copy MD (${checkedIds.size})` : "Copy MD";
     const copyText = () => {
-      const v = this.view || "summary";
+      const v = this.view || (isReview ? "comments" : "summary");
+      if (isReview && (v === "comments" || v === "summary")) {
+        if (!current?.text) return null;
+        return P.formatForGitHub(current.text, pair, current.n, comments.length ? checkedIds : null);
+      }
       const raw = v === "summary" ? current?.text : (this.extra[this.viewKey(v, current?.n ?? 0)] ?? current?.text);
-      if (!raw) return null;
-      return isReview && v === "summary" ? P.formatForGitHub(raw, pair, current?.n) : raw;
+      return raw || null;
     };
 
     const header = v_flex().flex_none().gap(4).px(12).pt(10).pb(8).border_b(1).border_color(t.border)
@@ -120,14 +132,14 @@ export class Reviews {
         .when(Boolean(current), (el) => el.child(h_flex().id("rv-copy").h(22).px(7).gap(4).items_center().rounded(5)
           .border_1().border_color(t.border).bg(t.background).text_size(11).text_color(t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-          .tooltip("Copy formatted Markdown for GitHub PR comments")
+          .tooltip("Copy clean conversational Markdown (checked items) to paste into GitHub")
           .on_click((_e, cx) => {
             const md = copyText();
             if (!md) return;
             cx.write_to_clipboard(md);
-            notify({ title: "coderwriter", body: "Copied review Markdown to clipboard", level: "info" });
+            notify({ title: "coderwriter", body: "Copied clean Markdown to clipboard", level: "info" });
           })
-          .child("Copy MD")))
+          .child(copyLabel)))
         .child(div().id("rv-refresh").size(22).flex().items_center().justify_center().rounded(5).text_color(t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.refresh(cx))
@@ -193,13 +205,14 @@ export class Reviews {
       return pair?.dual ? `${who.toUpperCase()} ${k}` : k;
     };
     const revStageIds = isReview ? ((current && pair?.reviewStagesByRound?.[current.n]) ?? pair?.reviewStages ?? []).filter((id) => id !== "tests" || (current && this.names.has(`tests-${current.n}.txt`))) : [];
-    const views = isReview ? (current ? [["summary", "Summary"], ...revStageIds.map((id) => [id, reviewStageLabel(id)])] : [])
+    const views = isReview ? (current ? [["comments", `Comments (${comments.length})`], ["summary", "Full"], ...revStageIds.map((id) => [id, reviewStageLabel(id)])] : [])
       : !team ? (this.names.has("handover.md") ? [...(current ? [["summary", "Summary"]] : []), ["handover", "Handover"]] : []) : [
       ...(current ? [["summary", "Summary"], ["coder", "Coder notes"], ...stageIds.map((id) => [id, P.STAGES[id]?.name ?? id])] : []),
       ...(this.names.has("plan.md") ? [["plan", "Plan"]] : []), ...(this.names.has("docs.md") ? [["docs", "Docs"]] : []),
       ...(this.names.has("report.md") ? [["report", "Report"]] : []), ...(this.names.has("handover.md") ? [["handover", "Handover"]] : []),
     ];
-    const view = views.some(([v]) => v === this.view) ? this.view : "summary";
+    const defaultView = isReview ? "comments" : "summary";
+    const view = views.some(([v]) => v === this.view) && !(isReview && this.view === "summary" && !this._pickedSummary) ? this.view : defaultView;
     const viewChips = views.length < (current ? 2 : 1) ? null : h_flex().id("rv-views").flex_none().flex_wrap().gap(4).px(10).py(6).border_b(1).border_color(t.border)
       .children(views.map(([v, name]) => {
         const on = v === view;
@@ -207,12 +220,60 @@ export class Reviews {
           .bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.muted)
           .when(on, (el) => el.font_medium())
           .hover((s) => s.bg(t.hover)).cursor_pointer()
-          .on_click((_e, cx) => this.show(v, cx))
+          .on_click((_e, cx) => { this._pickedSummary = v === "summary"; this.show(v, cx); })
           .child(name);
       }));
-    const other = view !== "summary" ? this.extra[this.viewKey(view, current?.n ?? 0)] : undefined;
+    const other = view !== "summary" && view !== "comments" ? this.extra[this.viewKey(view, current?.n ?? 0)] : undefined;
     const otherText = other === undefined ? "Loading…" : other === null ? `Not written yet (${this.fileFor(view, current?.n ?? 0)}).`
       : view === "tests" ? "```text\n" + other.trimEnd() + "\n```" : other;
+
+    const sevColor = { blocker: t.blocked, important: t.working, question: t.accent, nit: t.dim };
+    const commentsBody = () => {
+      if (!comments.length) {
+        return v_flex().gap(8).px(12).py(14)
+          .child(div().text_size(12.3).text_color(t.muted).child("No inline findings — looks clean."))
+          .child(h_flex().id("rv-copy-lgtm").h(26).px(9).gap(5).items_center().flex_none().rounded(6)
+            .border_1().border_color(t.border).bg(t.raised).text_size(11.5).text_color(t.foreground)
+            .cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => {
+              cx.write_to_clipboard("Looks good to me — nothing blocking from my side.\n");
+              notify({ title: "coderwriter", body: "Copied LGTM comment to clipboard", level: "info" });
+            })
+            .child("Copy LGTM"));
+      }
+      return v_flex().gap(8).px(10).py(8)
+        .child(div().px(2).text_size(11).text_color(t.dim).child("Click Copy on any card to paste onto that line/commit in GitHub, or check items + Copy MD."))
+        .children(comments.map((c) => {
+          const on = isChecked(c);
+          const sc = sevColor[c.severity] ?? t.dim;
+          return v_flex().id(`rv-c-${current.n}-${c.id}`).gap(6).p(9).rounded(7)
+            .border_1().border_color(on ? t.border : t.border + "66").bg(on ? t.background : t.background + "66")
+            .when(!on, (el) => el.opacity(0.55))
+            .child(h_flex().gap(6).items_center()
+              .child(div().id(`rv-chk-${current.n}-${c.id}`).size(15).flex_none().flex().items_center().justify_center().rounded(4)
+                .border_1().border_color(on ? t.accent : t.input).bg(on ? t.accent : t.background).cursor_pointer()
+                .on_click((_e, cx) => { this.toggled[`${current.n}:${c.id}`] = !on; cx.notify(); })
+                .when(on, (el) => el.child(svg(I("check")).size(10).text_color(t.accent_foreground))))
+              .when(Boolean(c.location), (el) => div().min_w(0).truncate().px(6).h(18).flex().items_center().rounded(4)
+                .bg(t.selected).text_size(11).font_family("JetBrains Mono").text_color(t.foreground).child(c.location))
+              .when(Boolean(c.severity), (el) => div().flex_none().px(5).h(17).flex().items_center().rounded(4)
+                .bg(sc + "22").text_size(10.2).font_semibold().text_color(sc).child(c.severity))
+              .when(Boolean(c.both), (el) => div().flex_none().px(5).h(17).flex().items_center().rounded(4)
+                .bg(t.ansi2 + "22").text_size(10.2).font_semibold().text_color(t.ansi2).child("both"))
+              .child(div().flex_1())
+              .child(h_flex().id(`rv-copy-${current.n}-${c.id}`).h(21).px(7).items_center().flex_none().rounded(5)
+                .border_1().border_color(t.border).bg(t.raised).text_size(10.8).text_color(t.foreground)
+                .cursor_pointer().hover((s) => s.bg(t.hover))
+                .tooltip("Copy conversational Markdown to paste on this line or commit in GitHub")
+                .on_click((_e, cx) => {
+                  cx.write_to_clipboard(c.inlineMd + "\n");
+                  notify({ title: "coderwriter", body: c.location ? `Copied comment for ${c.location}` : "Copied inline comment", level: "info" });
+                })
+                .child("Copy")))
+            .child(div().text_size(12).text_color(t.foreground)
+              .child(TextView.markdown(`rv-cm-${current.n}-${c.id}`, c.inlineMd).selectable(true)));
+        }));
+    };
 
     let content;
     if (!folder) content = empty("No folder", "Focus a terminal to see its reviews.");
@@ -235,8 +296,9 @@ export class Reviews {
           .child(`${repeats.length} finding${repeats.length === 1 ? "" : "s"} repeated from round ${current.n - 1}`))
         .children(repeats.map((f) => div().text_color(t.muted).truncate().child(`• ${f}`)))))
       .child(div().id("rv-body").flex_1().min_h(0).overflow_y_scrollbar()
-        .child(div().px(12).pb(12).text_size(12.5).text_color(t.foreground)
-          .child(TextView.markdown(`rv-md-${current.n}-${view}`, view === "summary" ? current.text : otherText).selectable(true))));
+        .child(view === "comments" ? commentsBody()
+          : div().px(12).pb(12).text_size(12.5).text_color(t.foreground)
+              .child(TextView.markdown(`rv-md-${current.n}-${view}`, view === "summary" ? current.text : otherText).selectable(true))));
 
     return v_flex().size_full().min_w(0).bg(t.background).rounded(10).border_1().border_color(t.border).overflow_hidden()
       .child(header)

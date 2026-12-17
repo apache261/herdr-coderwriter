@@ -2628,10 +2628,12 @@ export function prCheckBrief(p, round, kind, file, found, checks, incremental = 
     ? (t.state === "pass" ? ` The test command (\`${t.cmd}\`) passed.` : ` The test command (\`${t.cmd}\`) failed (output in ${t.file}); factor that into your review.`)
     : "";
   const format = ` Verify every finding against the actual code in this repo (check callers, types, and existing tests — no guesswork or unverified nits).` +
+    ` Keep the review focused and uncomplicated: report only issues worth discussing with a teammate; skip trivial style nits unless explicitly asked.` +
+    ` Write each finding as a short, natural, conversational comment a human reviewer can paste directly onto that line or commit in GitHub (peer-to-peer, e.g. asking a clarifying question or explaining the impact simply; include a small \`\`\`suggestion or code block only when genuinely helpful).` +
     ` Write your review to ${file}:` +
     ` first line exactly "VERDICT: PASS" (ready to approve, or only minor non-blocking nits) or "VERDICT: FAIL" (has blocking or important issues to fix before merge);` +
-    ` then a brief 1–2 line summary, followed by numbered findings, most important first, each prefixed with [Blocker], [Important], [Nit], or [Question], with \`path/to/file:line\`, why it matters, and a concrete suggested fix in a constructive tone for a fellow developer.` +
-    ` Put non-blocking nits/questions clearly tagged so they don't force VERDICT: FAIL. Do not edit project files.` + FINISH + ` Then stop.`;
+    ` then a brief 1-line summary, followed by numbered findings, most important first, each starting with [Blocker], [Important], [Question], or [Nit] and the exact \`path/to/file:line\` (or \`commit <sha>\`), followed by " — " and the conversational comment.` +
+    ` Do not edit project files.` + FINISH + ` Then stop.`;
 
   if (kind === "security") {
     const custom = sFocus ? `\n\nUSER'S CUSTOM SECURITY FOCUS (check every item explicitly and report findings or confirm checked):\n${quoted(sFocus)}` : "";
@@ -2704,16 +2706,120 @@ export function combineReviewRound(round, p, results, checks = {}, incremental =
   return parts.join("\n") + "\n";
 }
 
-export function formatForGitHub(text, p = null, round = null) {
-  const cleaned = (text ?? "")
+function parseNumberedBlocks(section) {
+  const blocks = [];
+  let cur = null, inFence = false;
+  for (const rawLine of linesOf(section)) {
+    const trimmed = rawLine.trim();
+    if (/^```/.test(trimmed)) inFence = !inFence;
+    const m = !inFence && /^\s*\d+[.)]\s+(.+)/.exec(rawLine);
+    if (m) {
+      if (cur) blocks.push(cur.join("\n").trim());
+      cur = [m[1]];
+    } else if (cur) {
+      // Stop a block if a new markdown heading starts outside a fence.
+      if (!inFence && /^#{1,6}\s+/.test(trimmed)) { blocks.push(cur.join("\n").trim()); cur = null; }
+      else cur.push(rawLine.replace(/^ {2,4}/, ""));
+    }
+  }
+  if (cur) blocks.push(cur.join("\n").trim());
+  return blocks.filter(Boolean);
+}
+
+const SEV_RANK = { blocker: 0, important: 1, question: 2, nit: 3 };
+
+function parseCommentBlock(raw, id, both = false) {
+  let rest = raw.trim();
+  let severity = null;
+  const sm = /^(?:\*\*|__)?\[(Blocker|Important|Question|Nit)\](?:\*\*|__)?\s*[:—–-]?\s*/i.exec(rest);
+  if (sm) { severity = sm[1].toLowerCase(); rest = rest.slice(sm[0].length); }
+
+  // Leading location: `path/file.ext:42`, `commit abc1234`, or bare path/file.ext:42
+  let location = null;
+  const leadLoc = /^(?:\*\*|__)?`?((?:commit\s+[0-9a-f]{7,40})|(?:[\w./-]+\.[a-z][\w]{0,6}(?::\d+(?:-\d+)?)?))`?(?:\*\*|__)?\s*(?:[:—–-]+\s*|\n)/i.exec(rest);
+  if (leadLoc) {
+    location = leadLoc[1];
+    rest = rest.slice(leadLoc[0].length).trim();
+  } else {
+    const firstLine = rest.split("\n")[0];
+    const inlineLoc = /`((?:commit\s+[0-9a-f]{7,40})|(?:[\w./-]+\.[a-z][\w]{0,6}:\d+(?:-\d+)?))`/i.exec(firstLine)
+      ?? /\b([\w./-]+\.[a-z][\w]{0,6}:\d+(?:-\d+)?)\b/i.exec(firstLine);
+    if (inlineLoc) location = inlineLoc[1];
+  }
+  const inlineMd = (rest || raw).trim();
+  const prMd = location ? `**\`${location}\`** — ${inlineMd}` : inlineMd;
+  return { id, severity, location, inlineMd, prMd, both, raw };
+}
+
+// Extract deduplicated, ready-to-paste conversational comments from a review-<n>.md file.
+export function extractReviewComments(text) {
+  const src = (text ?? "").replace(/\r\n/g, "\n");
+  const sections = src.split(/^##[ \t]+/m);
+  const consensus = [];
+  const rawItems = [];
+  if (sections.length === 1) {
+    for (const b of parseNumberedBlocks(src)) rawItems.push({ block: b, sec: 0 });
+  } else {
+    for (let i = 1; i < sections.length; i++) {
+      const nl = sections[i].indexOf("\n");
+      const head = (nl < 0 ? sections[i] : sections[i].slice(0, nl)).trim();
+      const body = nl < 0 ? "" : sections[i].slice(nl + 1);
+      const blocks = parseNumberedBlocks(body);
+      if (/^Consensus\b/i.test(head)) { consensus.push(...blocks); continue; }
+      for (const b of blocks) rawItems.push({ block: b, sec: i });
+    }
+  }
+  const sameComment = (a, b, secA, secB) => {
+    if (similar(a.raw, b.raw)) return true;
+    if (secA !== secB && a.location && b.location && a.location.toLowerCase() === b.location.toLowerCase()) {
+      const wa = words(a.inlineMd), wb = words(b.inlineMd);
+      let hit = 0;
+      for (const w of wa) if (wb.has(w)) hit++;
+      return hit >= 2;
+    }
+    return false;
+  };
+  const deduped = [];
+  for (const { block, sec } of rawItems) {
+    const parsed = parseCommentBlock(block, `c${deduped.length}`, consensus.some((c) => similar(c, block)));
+    const dup = deduped.find((x) => sameComment(x, parsed, x.sec, sec));
+    if (dup) {
+      if (dup.sec !== sec) dup.both = true;
+      // Keep the version with a code block / longer actionable detail if the first was terse.
+      if (!dup.raw.includes("```") && block.includes("```")) {
+        Object.assign(dup, parsed, { id: dup.id, both: dup.both, sec: dup.sec });
+      }
+      continue;
+    }
+    deduped.push({ ...parsed, sec });
+  }
+  deduped.sort((a, b) => {
+    const ra = SEV_RANK[a.severity] ?? 2, rb = SEV_RANK[b.severity] ?? 2;
+    if (ra !== rb) return ra - rb;
+    return Number(b.both) - Number(a.both);
+  });
+  return deduped.map(({ sec, ...rest }) => rest);
+}
+
+// Human-friendly Markdown for pasting into GitHub (no agent names, rounds, or VERDICT boilerplate).
+export function formatForGitHub(text, _p = null, _round = null, selectedIds = null) {
+  const comments = extractReviewComments(text);
+  const picked = selectedIds ? comments.filter((c) => selectedIds.has(c.id)) : comments;
+  if (picked.length === 1) return picked[0].prMd + "\n";
+  if (picked.length > 1) {
+    return picked.map((c) => {
+      const lines = c.prMd.split("\n");
+      return `- ${lines[0]}${lines.length > 1 ? "\n" + lines.slice(1).map((l) => `  ${l}`).join("\n") : ""}`;
+    }).join("\n\n") + "\n";
+  }
+  if (comments.length === 0) {
+    const v = /VERDICT:\s*(APPROVED|PASS)/i.test(text ?? "");
+    if (v) return "Looks good to me — nothing blocking from my side.\n";
+  }
+  return (text ?? "")
     .replace(/^VERDICT:\s*.*\r?\n+/i, "")
     .replace(/\s*\(\.coderwriter\/[^)]+\)/g, "")
-    .trim();
-  const pr = p?.reviewTarget?.pr;
-  const header = pr
-    ? `### Code Review — PR #${pr.number}: ${pr.title}`
-    : `### Code Review${round ? ` (Round ${round})` : ""}`;
-  return `${header}\n\n${cleaned}\n`;
+    .trim() + "\n";
 }
 
 async function runReviewerChecks(tab, g, round, whoKey, who, checkKinds, found, checks, incremental) {
