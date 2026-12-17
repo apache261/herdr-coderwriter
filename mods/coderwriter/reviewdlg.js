@@ -246,8 +246,8 @@ export class NewReview {
               .child(div().text_size(11.8).font_medium().child("Dual mode"))
               .child(div().w(24).h(14).rounded(7).p(2).flex().items_center().bg(dual ? t.accent : t.border).when(dual, (el) => el.justify_end())
                 .child(div().size(10).rounded(5).bg(dual ? t.accent_foreground : t.background)))))
-          .child(div().text_size(11.5).text_color(t.dim)
-            .child("Review a fellow dev's GitHub PR, branch, or commit range with Quality & Security checks (read-only).")))
+          .child(div().text_size(11.3).text_color(t.muted).px(9).py(6).rounded(6).bg(t.background).border_1().border_color(t.border)
+            .child("Steps: 1. Pick local repo folder → 2. Click a PR below (or paste # / PR URL / branch) → 3. Set Quality / Security focus → 4. Start (detached worktree; your files stay untouched).")))
 
         // Folder + worktree
         .child(v_flex().gap(6)
@@ -323,11 +323,15 @@ export class NewReview {
             .child(div().flex_1())
             .child(div().text_size(10.8).text_color(t.dim).child("Additional:"))
             .child(chipToggle(t, "nr-sk-pt", "glasses", "Ponytail", Boolean(pr.reviewPonytail),
-              (_e, cx) => { P.setPrefs({ reviewPonytail: !pr.reviewPonytail }); cx.notify(); },
+              (_e, cx) => { const next = !pr.reviewPonytail; P.setPrefs({ reviewPonytail: next, ...(next ? { reviewQuality: true } : {}) }); cx.notify(); },
               { tip: this.skills?.lens ? `Additional ponytail-review skill (${tilde(this.skills.lens)})` : "Additional ponytail-review skill (not installed)", muted: this.skills !== null && !this.skills.lens }))
             .child(chipToggle(t, "nr-sk-cf", "shield", "Cloudflare", Boolean(pr.reviewCloudflare),
-              (_e, cx) => { P.setPrefs({ reviewCloudflare: !pr.reviewCloudflare }); cx.notify(); },
+              (_e, cx) => { const next = !pr.reviewCloudflare; P.setPrefs({ reviewCloudflare: next, ...(next ? { reviewSecurity: true } : {}) }); cx.notify(); },
               { tip: this.skills?.security ? `Additional Cloudflare security-audit principles (${tilde(this.skills.security)})` : "Additional Cloudflare security-audit skill (not installed)", muted: this.skills !== null && !this.skills.security })))
+          .when(Boolean(this.skills && pr.reviewCloudflare && !this.skills.security), (el) => el.child(div().text_size(10.8).text_color(t.blocked)
+            .child(`Cloudflare skill not installed — run: ${P.SKILLS.security.install}`)))
+          .when(Boolean(this.skills && pr.reviewPonytail && !this.skills.lens), (el) => el.child(div().text_size(10.8).text_color(t.blocked)
+            .child(`Ponytail skill not installed — ${P.SKILLS.lens.install}`)))
           .child(v_flex().gap(4)
             .child(this.label(t, "Your Quality focus (optional)"))
             .child(Input.new(this.qualityInput).h(28).px(8).rounded(6).border_1().border_color(t.border).bg(t.background).text_size(11.8).text_color(t.foreground))
@@ -417,10 +421,12 @@ export class ReviewFocus {
           .child(chipToggle(t, "rf-s", "shield", "Security", this.security, (_e, cx) => { this.security = !this.security; cx.notify(); }))
           .child(div().flex_1())
           .child(div().text_size(10.8).text_color(t.dim).child("Additional:"))
-          .child(chipToggle(t, "rf-pt", "glasses", "Ponytail", this.ponytail, (_e, cx) => { this.ponytail = !this.ponytail; cx.notify(); },
+          .child(chipToggle(t, "rf-pt", "glasses", "Ponytail", this.ponytail, (_e, cx) => { this.ponytail = !this.ponytail; if (this.ponytail) this.quality = true; cx.notify(); },
             { muted: this.skills !== null && !this.skills.lens }))
-          .child(chipToggle(t, "rf-cf", "shield", "Cloudflare", this.cloudflare, (_e, cx) => { this.cloudflare = !this.cloudflare; cx.notify(); },
+          .child(chipToggle(t, "rf-cf", "shield", "Cloudflare", this.cloudflare, (_e, cx) => { this.cloudflare = !this.cloudflare; if (this.cloudflare) this.security = true; cx.notify(); },
             { muted: this.skills !== null && !this.skills.security })))
+        .when(Boolean(this.skills && this.cloudflare && !this.skills.security), (el) => el.child(div().text_size(10.8).text_color(t.blocked)
+          .child(`Cloudflare skill not installed — run: ${P.SKILLS.security.install}`)))
         .child(v_flex().gap(5)
           .child(div().text_size(11.5).font_medium().text_color(t.muted).child("Your Quality focus"))
           .child(Input.new(this.qualityInput).h(29).px(9).rounded(7).border_1().border_color(t.border).bg(t.background).text_size(12).text_color(t.foreground))

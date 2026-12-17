@@ -2635,8 +2635,9 @@ export function prCheckBrief(p, round, kind, file, found, checks, incremental = 
 
   if (kind === "security") {
     const custom = sFocus ? `\n\nUSER'S CUSTOM SECURITY FOCUS (check every item explicitly and report findings or confirm checked):\n${quoted(sFocus)}` : "";
+    const cfHost = found?.security ? found.security.replace(/SKILL\.md$/, "diff-review/instructions.host.md") : "";
     const skill = checks.cloudflare && found?.security
-      ? ` Also read ${found.security} (Cloudflare's security-audit skill) and apply its security principles and anti-patterns to this diff (do not run a full-repo audit).`
+      ? ` Also read Cloudflare's diff-review security method (${cfHost}, or ${found.security} if absent) and apply its introduced/reopened/exposed security rules to this diff while keeping the output format below (do not run a full-repo audit).`
       : "";
     return `You are conducting a SECURITY code review (round ${round}) for a fellow developer.\n\n${scope}${custom}\n\n` +
       `Check this change for real security vulnerabilities: injection (SQL, shell, template, SSRF), XSS/CSRF, authentication and authorization (RBAC, IDOR, tenant isolation), path traversal, secrets or PII in code/logs/errors, unsafe deserialization, weak crypto, risky new dependencies, and privilege escalation.` +
