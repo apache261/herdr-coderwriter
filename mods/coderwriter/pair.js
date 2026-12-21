@@ -1564,7 +1564,7 @@ const INSPECT_HANDOVER = [
   '    "worktree "*) wt=${line#worktree } ;;',
   '    "branch refs/heads/"*)',
   '      br=${line#branch refs/heads/}',
-  '      d=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d " ")',
+  '      d=$(git -C "$wt" status --porcelain -- . ":(exclude)$1" 2>/dev/null | wc -l | tr -d " ")',
   '      printf "WT\\t%s\\t%s\\t%s\\n" "$br" "$d" "$wt"',
   '      ;;',
   '  esac',
@@ -1606,23 +1606,19 @@ const HANDOVER_MERGE = [
   '  echo "Nothing to merge: $cur has no uncommitted changes or new commits ahead of $target." >&2; exit 1',
   'fi',
   'if [ -n "$target_wt" ] && [ "$target" != "$cur" ]; then',
-  '  tw_dirty=$(git -C "$target_wt" status --porcelain 2>/dev/null)',
+  '  tw_dirty=$(git -C "$target_wt" status --porcelain -- . ":(exclude)$rev" 2>/dev/null)',
   '  if [ -n "$tw_dirty" ]; then',
   '    echo "Cannot merge into $target: its working copy ($target_wt) has uncommitted changes. Commit or stash them there first, then retry Handover." >&2; exit 1',
   '  fi',
   'fi',
-  'if [ "$is_wt" != "1" ] && [ "$target" != "$cur" ]; then',
-  '  if [ "$target_exists" -eq 0 ]; then',
-  '    git checkout -b "$target" >&2; cur="$target"; target_exists=1',
-  '  elif [ -z "$target_wt" ]; then',
-  '    git checkout "$target" >&2; cur="$target"',
-  '  fi',
+  'if [ "$is_wt" != "1" ] && [ "$target" != "$cur" ] && [ "$target_exists" -eq 0 ]; then',
+  '  git checkout -b "$target" >&2; cur="$target"; target_exists=1',
   'fi',
   'committed=0',
   'if [ -n "$dirty" ]; then',
   '  [ -n "$msg" ] || { echo "Commit message is required." >&2; exit 1; }',
-  '  git add -A -- . ":(exclude)$rev"',
-  '  git reset -q -- "$rev" >/dev/null 2>&1 || true',
+  '  git add -A -- :/ >&2',
+  '  git reset -q -- "$rev" >/dev/null 2>&1 || git rm -r -f -q --cached --ignore-unmatch -- "$rev" >/dev/null 2>&1 || true',
   '  if ! git diff --cached --quiet; then',
   '    git commit -m "$msg" >&2',
   '    committed=1',
@@ -1682,8 +1678,8 @@ const HANDOVER_APPLY = [
   'trap cleanup EXIT',
   'real=$(git rev-parse --path-format=absolute --git-path index)',
   'if [ -f "$real" ]; then cp -p "$real" "$idx"; else rm -f "$idx"; fi',
-  'GIT_INDEX_FILE="$idx" git add -A -- . ":(exclude)$rev" >/dev/null 2>&1',
-  'GIT_INDEX_FILE="$idx" git reset -q -- "$rev" >/dev/null 2>&1 || true',
+  'GIT_INDEX_FILE="$idx" git add -A -- :/ >&2',
+  'GIT_INDEX_FILE="$idx" git reset -q -- "$rev" >/dev/null 2>&1 || GIT_INDEX_FILE="$idx" git rm -r -f -q --cached --ignore-unmatch -- "$rev" >/dev/null 2>&1 || true',
   'tree=$(GIT_INDEX_FILE="$idx" git write-tree)',
   'base=$(git merge-base "$target" HEAD 2>/dev/null || git rev-parse HEAD)',
   'git diff --binary "$base" "$tree" -- . ":(exclude)$rev" > "$patch"',
@@ -1718,18 +1714,17 @@ const WIN_HANDOVER_MERGE = [
   'if ($dirty.Count -eq 0 -and $target -eq $cur) { [Console]::Error.WriteLine("Nothing to commit: working copy on $cur is already clean."); exit 1 }',
   'if ($dirty.Count -eq 0 -and $targetExists -and $ahead -eq 0) { [Console]::Error.WriteLine("Nothing to merge: $cur has no uncommitted changes or new commits ahead of $target."); exit 1 }',
   'if ($targetWt -and $target -ne $cur) {',
-  '  $twDirty = @(git -C $targetWt status --porcelain 2>$null | Where-Object { $_ })',
+  '  $twDirty = @(git -C $targetWt status --porcelain "--" . ":(exclude)$rev" 2>$null | Where-Object { $_ })',
   '  if ($twDirty.Count -gt 0) { [Console]::Error.WriteLine("Cannot merge into $target: its working copy ($targetWt) has uncommitted changes. Commit or stash them there first, then retry Handover."); exit 1 }',
   '}',
-  'if ($isWt -ne "1" -and $target -ne $cur) {',
-  '  if (-not $targetExists) { git checkout -b $target 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $cur = $target; $targetExists = $true }',
-  '  elseif (-not $targetWt) { git checkout $target 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $cur = $target }',
+  'if ($isWt -ne "1" -and $target -ne $cur -and -not $targetExists) {',
+  '  git checkout -b $target 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $cur = $target; $targetExists = $true',
   '}',
   '$committed = 0',
   'if ($dirty.Count -gt 0) {',
   '  if (-not $msg) { [Console]::Error.WriteLine("Commit message is required."); exit 1 }',
-  '  git add -A "--" . ":(exclude)$rev"; if ($LASTEXITCODE -ne 0) { exit 1 }',
-  '  git reset -q "--" $rev *>$null',
+  '  git add -A "--" ":/" 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '  git reset -q "--" $rev *>$null; if ($LASTEXITCODE -ne 0) { git rm -r -f -q --cached --ignore-unmatch "--" $rev *>$null }',
   '  git diff --cached --quiet; if ($LASTEXITCODE -ne 0) { git commit -m $msg 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }; $committed = 1 }',
   '}',
   '$srcSha = (git rev-parse HEAD).Trim(); if ($LASTEXITCODE -ne 0) { exit 1 }',
@@ -1773,8 +1768,8 @@ const WIN_HANDOVER_APPLY = [
   '  $real = (git rev-parse --path-format=absolute --git-path index 2>$null); $real = if ($real) { "$real".Trim() } else { "" }',
   '  if ($real -and (Test-Path -LiteralPath $real -PathType Leaf)) { Copy-Item -LiteralPath $real -Destination $idx -Force } else { Remove-Item -LiteralPath $idx -Force -ErrorAction SilentlyContinue }',
   '  $env:GIT_INDEX_FILE = $idx',
-  '  git add -A "--" . ":(exclude)$rev" *>$null; if ($LASTEXITCODE -ne 0) { exit 1 }',
-  '  git reset -q "--" $rev *>$null',
+  '  git add -A "--" ":/" 1>&2; if ($LASTEXITCODE -ne 0) { exit 1 }',
+  '  git reset -q "--" $rev *>$null; if ($LASTEXITCODE -ne 0) { git rm -r -f -q --cached --ignore-unmatch "--" $rev *>$null }',
   '  $tree = (git write-tree).Trim(); if ($LASTEXITCODE -ne 0 -or -not $tree) { exit 1 }',
   '  Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue',
   '  $base = (git merge-base $target HEAD 2>$null); if ($LASTEXITCODE -ne 0 -or -not $base) { $base = (git rev-parse HEAD).Trim() } else { $base = "$base".Trim() }',
@@ -1864,7 +1859,7 @@ export async function inspectHandover(p) {
   const [aheadR, statusR, ...wtDirty] = await Promise.all([
     p.baseHead && head ? gitExec(p, ["rev-list", "--count", `${p.baseHead}..HEAD`], 15000).catch(() => null) : null,
     top ? gitExec(p, ["-C", top, "status", "--porcelain", "--", ".", `:(exclude)${REVIEW_DIR}`], 15000).catch(() => null) : null,
-    ...wtEntries.map(([, path]) => gitExec(p, ["-C", path, "status", "--porcelain"], 15000).catch(() => null)),
+    ...wtEntries.map(([, path]) => gitExec(p, ["-C", path, "status", "--porcelain", "--", ".", `:(exclude)${REVIEW_DIR}`], 15000).catch(() => null)),
   ]);
   if (aheadR?.code === 0) info.ahead = Number(aheadR.stdout.trim()) || 0;
   if (statusR?.code === 0) info.status = linesOf(statusR.stdout).filter(Boolean);
@@ -1887,6 +1882,7 @@ async function syncGitHead(tab) {
 }
 
 export function handover(tab, { targetBranch, mode = "merge", message = "" } = {}) {
+  if (busy[tab]) { notify({ title: "coderwriter", body: "The session is busy: retry Handover when it finishes", level: "warning" }); return; }
   return job(tab, async (g) => {
     const p = pair(tab);
     if (!p) throw new Error("This pair is gone");
@@ -1901,7 +1897,8 @@ export function handover(tab, { targetBranch, mode = "merge", message = "" } = {
       : (win ? await ps(WIN_HANDOVER_MERGE, [REVIEW_DIR, target, msg, p.worktree ? "1" : "0"], { cwd: p.folder, timeout: 120000, ...where(p) }) : await sh(p, HANDOVER_MERGE, [REVIEW_DIR, target, msg, p.worktree ? "1" : "0"], 120000));
     if (gen[tab] !== g) throw new Cancelled();
     if (r.code !== 0) {
-      const err = linesOf((r.stderr || r.stdout || "Handover failed").trim()).filter(Boolean).pop();
+      const lines = linesOf((r.stderr || r.stdout || "Handover failed").trim()).map((l) => l.trim()).filter(Boolean);
+      const err = lines.filter((l) => !l.startsWith("hint:")).pop() || lines.pop();
       throw new Error(err || "Handover failed");
     }
     const kv = parseKeyVal(r.stdout);
@@ -2634,14 +2631,13 @@ export function prCheckBrief(p, round, kind, file, found, checks, incremental = 
     ? ` Suggest fixes (ON): whenever there's a clean, verified fix on the diff lines, drop in a short GitHub suggested-change block (\`\`\`suggestion\\n...\\n\`\`\`) with the exact replacement lines for the cited line or range so ${author} can commit it in one click — only when you've verified syntax and surrounding code.`
     : ` Suggest fixes (OFF): do NOT include \`\`\`suggestion code blocks; just point out the issue and suggest the fix briefly in plain words.`;
   const format = ` Verify every finding against the actual code in this repo (check callers, types, and existing tests — no guesswork or unverified nits).` +
-    ` Voice & style: write like a real, outgoing American senior engineer reviewing a teammate's PR — warm, approachable, conversational, and technically sharp, never robotic or stiff.` +
-    ` Speak naturally in the first person ("I scanned through this...", "I think...", "I caught...", "Nice job on...", "Quick catch here..."). Avoid AI clichés ("delve", "robust", "comprehensive", "it is worth noting") and never write long essays.` +
-    ` Keep every inline comment SHORT and punchy (1–3 crisp sentences max): state what's off, why it matters, and the fix — skip filler and skip trivial style nits unless asked.` +
-    ` Use a light feedback-sandwich tone where it fits naturally (quick genuine nod to what looks good → short, clear catches → upbeat wrap-up).` +
+    ` Voice & style: write in a clear, professional QA tone while still sounding like a collaborative colleague — direct, objective, respectful, and constructive, never stiff, robotic, or condescending.` +
+    ` Speak plainly in the first person ("I checked...", "When I trace...", "This can fail if...", "Could we..."). Avoid filler praise, forced compliments, and AI clichés ("delve", "robust", "comprehensive", "it is worth noting"), and never write long essays.` +
+    ` Keep every inline comment SHORT and focused (1–3 crisp sentences max): state what breaks or looks off, the impact or repro path, and the expected fix — skip trivial style nits unless asked.` +
     suggestRule +
     ` Write your review to ${file}:` +
     ` first line exactly "VERDICT: PASS" (complete and ready to approve, or only minor non-blocking nits/questions) or "VERDICT: FAIL" (has critical or important issues to fix before merge);` +
-    ` then a brief 1–2 sentence human-like summary (sandwich style if applicable), followed by numbered findings, most important first, each starting with a severity label [Critical], [Important], [Question], or [Nit] and the exact \`path/to/file:line\` or \`path/to/file:start-end\` on the NEW (right-hand) side of the diff (or \`commit <sha>\`), followed by " — " and your short first-person comment.` +
+    ` then a brief 1–2 sentence summary of the review outcome, followed by numbered findings, most important first, each starting with a severity label [Critical], [Important], [Question], or [Nit] and the exact \`path/to/file:line\` or \`path/to/file:start-end\` on the NEW (right-hand) side of the diff (or \`commit <sha>\`), followed by " — " and your concise comment.` +
     ` Do not edit project files, push commits, or merge the PR.` + FINISH + ` Then stop.`;
 
   if (kind === "security") {
@@ -3006,30 +3002,23 @@ function formatInlineBody(c, { stripSuggestions = false } = {}) {
 }
 
 function authorGreeting(author, status, event, { hasInline = false, hasFolded = false } = {}) {
-  const hi = author ? `Hey @${author}! ` : "Hey! ";
+  const hi = author ? `Hi @${author}, ` : "";
   if (status === "incomplete") {
-    return `${hi}I took a first pass through the diff and dropped what I caught so far — one of my checks didn't finish cleanly, so I'll hold off on signing off until the full run completes.`;
+    return `${hi}${hi ? "sharing" : "Sharing"} my review notes so far — one of the checks didn't finish cleanly, so I'll hold off on sign-off until the full run completes.`;
   }
   if (event === "APPROVE" || status === "pass") {
     if (hasInline || hasFolded) {
-      return `${hi}I just scanned through this and really like how clean it turned out — nice work! I left a quick non-blocking note below, nothing that should hold this up.`;
+      return `${hi}I reviewed the changes and everything checks out. I left a few minor non-blocking notes below.`;
     }
-    return `${hi}I just scanned through the diff — super clean work here, nicely put together! Everything looks solid on my end, so feel free to ship it whenever you're ready.`;
+    return `${hi}I reviewed the changes and everything looks good from my side — no issues found.`;
   }
   if (hasInline && !hasFolded) {
-    return `${hi}Thanks for putting this together — I scanned through the diff and the cleanup looks really good overall! I caught a few things I think we should tighten up before this goes in (dropped quick notes inline below).`;
+    return `${hi}I reviewed the changes and found a few items to address before merge (details in the inline comments below). Let me know once updated and I'll take another look.`;
   }
   if (hasInline && hasFolded) {
-    return `${hi}Thanks for putting this together — I scanned through the diff and the cleanup looks really good overall! I caught a few things I think we should tighten up first (left quick notes inline plus a couple below):`;
+    return `${hi}I reviewed the changes and found a few items to address before merge (inline comments on the diff, plus a few notes below):`;
   }
-  return `${hi}Thanks for putting this together — I scanned through the diff and the cleanup looks really good overall! I caught a few things I think we should tighten up before this goes in:`;
-}
-
-function authorClosing(status, event) {
-  if (status === "fail" || event === "REQUEST_CHANGES") {
-    return "Really close though — once these are squared away, ping me and I'm happy to take another quick look!";
-  }
-  return null;
+  return `${hi}I reviewed the changes and found a few items to address before merge:`;
 }
 
 export function buildGitHubReviewPayload(text, p = null, round = null, selectedIds = null, { event = null, diffMap = null, autoApprove = false, decision = null } = {}) {
@@ -3083,9 +3072,6 @@ export function buildGitHubReviewPayload(text, p = null, round = null, selectedI
     }).join("\n\n");
     bodyParts.push(list);
   }
-  const closing = authorClosing(dec.status, resolvedEvent);
-  if (closing) bodyParts.push(closing);
-
   const payload = {
     body: bodyParts.join("\n\n").trim(),
     event: resolvedEvent,
