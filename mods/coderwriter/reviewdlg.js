@@ -5,7 +5,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { theme, spaces, panes, focused, openOverlay, closeOverlay, props, pickFolder, run, home, setShared } from "herdr";
 import * as P from "./pair.js";
-import { I, ROLE_COLOR, tilde, agentIcon, known, refreshKnown, agentFor, allAgents } from "./agents.js";
+import { I, ROLE_COLOR, tilde, agentIcon, known, refreshKnown, agentFor, allAgents, tuneRow } from "./agents.js";
 
 export const NEW_REVIEW = "coderwriter.newReviewRequest";
 export const REVIEW_FOCUS_REQ = "coderwriter.reviewFocusRequest";
@@ -89,7 +89,10 @@ export class NewReview {
     this.prs = null; // { ok, prs, error }
     this.pickedPr = null;
     this.skills = null;
+    this.openPicker = null;
+    this.loadingModels = false;
     this.loadFolder(cx);
+    this.loadModels(cx, false);
     cx.spawn(async (cx) => {
       try {
         const list = await refreshKnown(this.machine);
@@ -103,6 +106,15 @@ export class NewReview {
         }
       } catch { /* ignore */ }
       cx.notify();
+    });
+  }
+
+  loadModels(cx, live = false) {
+    if (this.loadingModels && !live) return;
+    this.loadingModels = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { await P.refreshModelCatalog(this.machine, { live }); } finally { this.loadingModels = false; cx.notify(); }
     });
   }
 
@@ -187,23 +199,14 @@ export class NewReview {
   label(t, text) { return div().text_size(11.5).font_medium().text_color(t.muted).child(text); }
 
   tune(t, role) {
-    const pr = P.prefs(), key = pr[role], models = P.MODELS[key];
-    const cur = pr.tune[role] ?? {};
-    const curModel = models && models.includes(cur.model) ? cur.model : "";
-    const efforts = P.effortsFor(key, curModel);
-    if (!models && !efforts) return div();
-    const chip = (id, label, list, field) => {
-      const raw = cur[field] ?? "";
-      const v = list.includes(raw) ? raw : "";
-      const next = list[(list.indexOf(v) + 1) % list.length];
-      return h_flex().id(`nr-${role}-${id}`).h(23).px(8).gap(5).items_center().flex_none().rounded(6).border_1().border_color(t.border).bg(t.background)
-        .text_size(11.3).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { P.setPrefs({ tune: { ...pr.tune, [role]: { ...cur, [field]: next } } }); cx.notify(); })
-        .child(div().text_color(t.dim).child(label)).child(div().text_color(v ? t.foreground : t.muted).font_medium().child(v || "default"));
-    };
-    return h_flex().gap(6).items_center()
-      .when(Boolean(models), (el) => el.child(chip("model", "Model", models, "model")))
-      .when(Boolean(efforts), (el) => el.child(chip("effort", "Effort", efforts, "effort")));
+    return tuneRow(t, role, {
+      machine: this.machine,
+      prefix: "nr",
+      openKey: this.openPicker,
+      setOpen: (k) => { this.openPicker = k; },
+      loading: this.loadingModels,
+      onRefresh: (cx) => this.loadModels(cx, true),
+    });
   }
 
   agents(t, role) {

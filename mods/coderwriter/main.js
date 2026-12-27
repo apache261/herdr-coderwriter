@@ -30,6 +30,7 @@ class Bar {
     P.resumeNote();
     const machine = spaces().find((s) => s.active)?.machine ?? null;
     cx.spawn(async (cx) => { try { await refreshKnown(machine); } catch { /* shown on Start */ } cx.notify(); });
+    cx.spawn(async (cx) => { try { await P.refreshModelCatalog(machine); } catch { /* fallback used */ } cx.notify(); });
     cx.timer.every(15000, () => P.prune());
     // Key commands ("coderwriter.<command>" in keys.json, or herdr-app do).
     cx.spawn(async (cx) => {
@@ -92,7 +93,8 @@ class Bar {
         let space = (!req.worktree && spaces().find((s) => (s.machine ?? null) === (active?.machine ?? null) && P.normPath(s.folder) === P.normPath(folder)))
           ?? active ?? await P.openSpace(folder);
         let list = known(space.machine);
-        try { list = await refreshKnown(space.machine); } catch { /* use the cached list */ }
+        const needCat = Object.keys(P.modelCatalog(space.machine)).length === 0;
+        try { [list] = await Promise.all([refreshKnown(space.machine), ...(needCat ? [P.refreshModelCatalog(space.machine)] : [])]); } catch { /* use the cached list */ }
         const pick = (key, role) => agentFor(key, list, role);
         const w = pick(pr.writer, "writer"), r = pick(pr.reviewer, "reviewer"), tt = pr.team ? pick(pr.tester, "tester") : null, pm = pr.team ? pick(pr.pm, "pm") : null;
         const docs = pr.team && pr.docsOn ? pick(pr.docs, "docs") : null;
@@ -136,7 +138,8 @@ class Bar {
         let space = (!req.worktree && spaces().find((s) => (s.machine ?? null) === (active?.machine ?? null) && P.normPath(s.folder) === P.normPath(folder)))
           ?? active ?? await P.openSpace(folder);
         let list = known(space.machine);
-        try { list = await refreshKnown(space.machine); } catch { /* use cached */ }
+        const needCat = Object.keys(P.modelCatalog(space.machine)).length === 0;
+        try { [list] = await Promise.all([refreshKnown(space.machine), ...(needCat ? [P.refreshModelCatalog(space.machine)] : [])]); } catch { /* use cached */ }
         const r1 = agentFor(pr.reviewer, list, "reviewer");
         const r2 = req.dual ? agentFor(pr.reviewer2, list, "reviewer2") : null;
         for (const [role, a, key] of [["Reviewer 1", r1, pr.reviewer], ...(r2 ? [["Reviewer 2", r2, pr.reviewer2]] : [])]) {

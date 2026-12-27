@@ -89,22 +89,69 @@ export const RECOMMENDED = {
   reviewer2: { agent: "codex", model: "", effort: "high" },
   docs: { agent: "claude", model: "sonnet", effort: "low" },
 };
+export const MODEL_CATALOG = "coderwriter.modelCatalog";
+// Minimal fallbacks used only before catalog.py finishes or for agents with no dynamic model list (e.g. Gemini CLI).
 export const MODELS = {
   claude: ["", "opus", "sonnet", "haiku"],
   gemini: ["", "auto", "pro", "flash", "flash-lite"],
-  antigravity: ["", "gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"],
 };
 export const EFFORTS = {
   claude: ["", "low", "medium", "high", "xhigh", "max"],
   codex: ["", "low", "medium", "high"],
   antigravity: ["", "low", "medium", "high", "xhigh"],
 };
-// Only Neon and Hydrogen expose an xhigh variant in agy; keep other models on low/medium/high.
-export function effortsFor(key, model = "") {
-  if (key === "antigravity" && model && model !== "gemini-4-neon" && model !== "gemini-4-hydrogen") {
-    return ["", "low", "medium", "high"];
+export function modelCatalog(machine = null) { return shared(MODEL_CATALOG)?.[machine ?? ""] ?? {}; }
+export function modelItemsFor(key, machine = null) {
+  const cat = modelCatalog(machine)[key];
+  if (cat?.models?.length) return [{ id: "", label: "default", efforts: cat.efforts ?? [] }, ...cat.models];
+  const fb = MODELS[key];
+  if (fb) return fb.map((id) => ({ id, label: id || "default", efforts: null }));
+  return key === "antigravity" || key === "codex" ? [{ id: "", label: "default", efforts: null }] : null;
+}
+export function modelsFor(key, machine = null) {
+  const items = modelItemsFor(key, machine);
+  return items ? items.map((m) => m.id) : null;
+}
+export function modelLabelFor(key, model = "", machine = null) {
+  if (!model) return "default";
+  const found = modelItemsFor(key, machine)?.find((m) => m.id === model);
+  return found?.label || model;
+}
+export function effortsFor(key, model = "", machine = null) {
+  const cat = modelCatalog(machine)[key];
+  if (cat?.models?.length) {
+    if (model) {
+      const item = cat.models.find((m) => m.id === model);
+      if (item) return item.efforts?.length ? ["", ...item.efforts] : null;
+    }
+    return cat.efforts?.length ? ["", ...cat.efforts] : null;
   }
   return EFFORTS[key] ?? null;
+}
+const catalogLoads = {};
+export function refreshModelCatalog(machine = null, { live = false } = {}) {
+  const mk = machine ?? "";
+  if (!live && catalogLoads[mk]) return catalogLoads[mk];
+  const p = (async () => {
+    try {
+      const code = await readTextFile(`${appHome()}/mods/coderwriter/catalog.py`);
+      if (!code) return modelCatalog(machine);
+      const args = ["-c", code, ...(live ? ["live"] : [])];
+      const r = await execPython(args, { timeout: 25000, ...(machine ? { on: machine } : {}) });
+      if (r.code !== 0 || !r.stdout?.trim()) return modelCatalog(machine);
+      const got = JSON.parse(r.stdout);
+      const all = shared(MODEL_CATALOG) ?? {};
+      const merged = { ...(all[mk] ?? {}), ...got };
+      setShared(MODEL_CATALOG, { ...all, [mk]: merged });
+      return merged;
+    } catch {
+      return modelCatalog(machine);
+    } finally {
+      if (catalogLoads[mk] === p) delete catalogLoads[mk];
+    }
+  })();
+  catalogLoads[mk] = p;
+  return p;
 }
 export function useRecommended() {
   const pr = prefs();
@@ -122,9 +169,10 @@ function flagValue(args, names) {
 }
 function tuneArgs(key, role, extraFlags = [], opts = {}) {
   const t = role ? prefs().tune[role] ?? {} : {};
-  const models = MODELS[key];
+  const machine = opts.machine ?? null;
+  const models = modelsFor(key, machine);
   const model = models && models.includes(t.model) ? t.model : "";
-  const efforts = effortsFor(key, model);
+  const efforts = effortsFor(key, model, machine);
   let effort = efforts && efforts.includes(t.effort) ? t.effort : "";
   // In one-shot mode, bump the writer to high effort when the agent supports it so it
   // plans and self-verifies thoroughly on the first turn.
@@ -134,11 +182,14 @@ function tuneArgs(key, role, extraFlags = [], opts = {}) {
   const userModel = flagValue(extraFlags, ["--model", "-m"]);
   const userEffort = flagValue(extraFlags, ["--effort"]);
   if (key === "claude") return [...(!userModel && model ? ["--model", model] : []), ...(!userEffort && effort ? ["--effort", effort] : [])];
-  if (key === "codex") return effort ? ["-c", `model_reasoning_effort="${effort}"`] : [];
+  if (key === "codex") {
+    const hasCodexEffort = extraFlags.some((a) => /^model_reasoning_effort\s*=/.test(a));
+    return [...(!userModel && model ? ["-m", model] : []), ...(!hasCodexEffort && effort ? ["-c", `model_reasoning_effort="${effort}"`] : [])];
+  }
   if (key === "gemini") return !userModel && model ? ["--model", model] : [];
   if (key === "antigravity") {
     // agy rejects --effort when --model already includes an effort suffix (e.g. gemini-4-neon-high).
-    const modelHasEffort = typeof userModel === "string" && /-(low|medium|high|xhigh|max)$/i.test(userModel);
+    const modelHasEffort = typeof userModel === "string" && /-(none|low|medium|high|xhigh|max)$/i.test(userModel);
     return [...(!userModel && model ? ["--model", model] : []), ...(!userEffort && !modelHasEffort && effort ? ["--effort", effort] : [])];
   }
   return [];
@@ -2443,7 +2494,7 @@ async function launchRole({ spaceId, rawTab, machine, folder, role, agent, inTab
   if (inTab) args.push("--label", `herdr.space=${spaceId}`, "--label", `herdr.tab=${rawTab}`);
   const win = isWin(machine, folder);
   const argv = withShellPath(
-    launchArgv(agent, role, { oneShot, extra: charterArgs(agent.key, role, { team, review, agyPmAgent }), win }),
+    launchArgv(agent, role, { oneShot, machine, extra: charterArgs(agent.key, role, { team, review, agyPmAgent }), win }),
     { machine, folder },
   );
   args.push("--label", `coderwriter.role=${role}`, "--label", `coderwriter.pair=${rawTab}`, "--", ...argv);
